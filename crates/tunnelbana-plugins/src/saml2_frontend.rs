@@ -85,6 +85,9 @@ struct Saml2FrontendConfig {
     /// `[frontend.config.organization]` — published in IdP metadata.
     #[serde(default)]
     organization: Option<crate::saml_metadata::OrganizationConfig>,
+    /// Expanded named signer for the generated IdP metadata document.
+    #[serde(default)]
+    metadata_signer: Option<crate::saml_metadata::MetadataSignerConfig>,
     /// `[[frontend.config.contact_person]]` — published in IdP metadata.
     #[serde(default)]
     contact_person: Vec<crate::saml_metadata::ContactPersonConfig>,
@@ -279,6 +282,7 @@ pub struct Saml2Frontend {
     want_authn_requests_signed: bool,
     organization: Option<gamlastan::metadata::types::organization::Organization>,
     contact_persons: Vec<gamlastan::metadata::types::contact::ContactPerson>,
+    metadata_signer: Option<crate::saml_metadata::MetadataSigner>,
     policy: BTreeMap<String, SpPolicy>,
     mapper: Arc<AttributeMapper>,
     /// Backend name every flow is pinned to, if configured.
@@ -318,6 +322,11 @@ impl Saml2Frontend {
         let mut km = KeysManager::new();
         km.add_key(signing_key);
         let signer = SamlSigner::new(km);
+        let metadata_signer = cfg
+            .metadata_signer
+            .as_ref()
+            .map(crate::saml_metadata::MetadataSigner::load)
+            .transpose()?;
 
         let name_id_formats = match (&cfg.name_id_format, &cfg.name_id_formats) {
             (Some(_), Some(_)) => {
@@ -423,6 +432,7 @@ impl Saml2Frontend {
             want_authn_requests_signed: cfg.want_authn_requests_signed,
             organization: cfg.organization.as_ref().map(|o| o.to_organization()),
             contact_persons: crate::saml_metadata::contact_persons(&cfg.contact_person)?,
+            metadata_signer,
             policy: cfg.policy,
             mapper: bx.attribute_mapper.clone(),
             backend: cfg.backend,
@@ -1080,9 +1090,13 @@ impl Saml2Frontend {
             attributes: vec![],
         };
 
+        let metadata_id = self
+            .metadata_signer
+            .as_ref()
+            .map(|_| crate::saml_metadata::entity_descriptor_id(&self.idp_entity_id));
         let entity = EntityDescriptor {
             entity_id: self.idp_entity_id.clone(),
-            id: None,
+            id: metadata_id.clone(),
             valid_until: None,
             cache_duration: None,
             has_signature: false,
@@ -1098,9 +1112,13 @@ impl Saml2Frontend {
             contact_persons: self.contact_persons.clone(),
             additional_metadata_locations: vec![],
         };
-        entity
+        let xml = entity
             .to_xml_string()
-            .map_err(|e| Error::Internal(format!("serializing IdP metadata: {e}")))
+            .map_err(|e| Error::Internal(format!("serializing IdP metadata: {e}")))?;
+        match (&self.metadata_signer, metadata_id) {
+            (Some(signer), Some(id)) => signer.sign_entity_descriptor(&xml, &id),
+            _ => Ok(xml),
+        }
     }
 }
 

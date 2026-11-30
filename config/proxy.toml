@@ -59,6 +59,16 @@ attributes = "config/attributes.toml"
 level = "info"      # tracing EnvFilter directive, e.g. "info,tunnelbana=debug"
 format = "pretty"   # "pretty" or "json"
 
+# Optional named publisher keys for enveloped signatures on generated SAML
+# metadata. Omit these entries and each module's `metadata_signer` to retain
+# unsigned metadata. One signer may be shared by frontends and backends when a
+# single authority publishes both; define separate names to split that trust.
+# Distribute the matching certificate out of band to metadata consumers.
+# [[saml_metadata_signer]]
+# name = "common"
+# key_path = "keys/metadata.key"
+# cert_path = "keys/metadata.crt"
+
 # ── Frontend: OpenID Provider ───────────────────────────────────────────────
 [[frontend]]
 type = "oidc"
@@ -137,6 +147,7 @@ name = "Upstream"
 #   [backend.config]
 #   sp_key_path = "keys/sp.key"        # SP private key (PEM)
 #   sp_cert_path = "keys/sp.crt"       # published in SP metadata
+#   metadata_signer = "common"          # optional named metadata publisher key
 #   idp_entity_id = "https://idp.sunet.se/idp"
 #   idp_sso_url = "https://idp.sunet.se/idp/profile/SAML2/Redirect/SSO"
 #   idp_cert_path = "keys/idp.crt"     # IdP signing cert (verifies the Response)
@@ -218,6 +229,7 @@ name = "Upstream"
 #   [frontend.config]
 #   idp_key_path = "keys/idp.key"
 #   idp_cert_path = "keys/idp.crt"
+#   metadata_signer = "common"         # optional named metadata publisher key
 #   sign_assertions = true
 #   # Serve metadata at the entityid URL too (SATOSA: entityid_endpoint) by
 #   # making the entity id a URL under this module:

@@ -934,6 +934,46 @@ fn parse_entity(xml: &str) -> gamlastan::metadata::types::entity_descriptor::Ent
     .to_owned()
 }
 
+fn verifier_for_certificate(path: &str) -> gamlastan::crypto::SamlVerifier {
+    use gamlastan::crypto::keys::loader;
+    use gamlastan::crypto::KeysManager;
+
+    let pem = std::fs::read(path).unwrap();
+    let cert_b64: String = String::from_utf8_lossy(&pem)
+        .lines()
+        .filter(|line| !line.contains("CERTIFICATE"))
+        .map(str::trim)
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(cert_b64)
+        .unwrap();
+    let mut keys = KeysManager::new();
+    keys.add_key(loader::load_x509_cert_der(&der).unwrap());
+    keys.add_trusted_cert(der);
+    gamlastan::crypto::SamlVerifier::new(keys)
+}
+
+fn assert_metadata_signature(xml: &str, certificate: &str) {
+    use gamlastan::crypto::VerifyResult;
+
+    let entity = parse_entity(xml);
+    let id = entity.id.as_deref().expect("signed metadata ID");
+    assert!(entity.has_signature);
+    gamlastan::metadata::MetadataSigningProfile::validate_signature_profile(xml, id).unwrap();
+    match verifier_for_certificate(certificate)
+        .verify_enveloped(xml)
+        .unwrap()
+    {
+        VerifyResult::Valid { references, .. } => assert!(
+            references
+                .iter()
+                .any(|reference| reference.uri == format!("#{id}")),
+            "signature must cover the parsed EntityDescriptor"
+        ),
+        VerifyResult::Invalid { reason } => panic!("metadata signature is invalid: {reason}"),
+    }
+}
+
 #[tokio::test]
 async fn saml_frontend_metadata_carries_organization_and_contact() {
     let idp = frontend_with(org_contact_json());
@@ -1001,6 +1041,99 @@ async fn saml_backend_metadata_carries_organization_contact_and_accurate_endpoin
         .assertion_consumer_services
         .iter()
         .all(|e| e.endpoint.location == ACS_URL));
+}
+
+#[tokio::test]
+async fn saml_metadata_stays_unsigned_without_an_explicit_signer() {
+    let idp = frontend();
+    let sp = backend();
+
+    let mut idp_ctx = Context::new(HttpRequestData::default(), State::new());
+    let idp_xml = match idp.handle_endpoint(&mut idp_ctx, "metadata").await.unwrap() {
+        FrontendAction::Respond(response) => String::from_utf8(response.body).unwrap(),
+        _ => panic!("expected frontend metadata response"),
+    };
+    let mut sp_ctx = Context::new(HttpRequestData::default(), State::new());
+    let sp_xml = match sp.handle_endpoint(&mut sp_ctx, "metadata").await.unwrap() {
+        BackendAction::Respond(response) => String::from_utf8(response.body).unwrap(),
+        _ => panic!("expected backend metadata response"),
+    };
+
+    for xml in [&idp_xml, &sp_xml] {
+        let entity = parse_entity(xml);
+        assert!(entity.id.is_none());
+        assert!(!entity.has_signature);
+        assert!(!xml.contains("<ds:Signature"));
+    }
+}
+
+#[tokio::test]
+async fn one_metadata_key_can_sign_frontend_and_backend_descriptors() {
+    let metadata_signer = serde_json::json!({
+        "key_path": testdata("sp-key.pem"),
+        "cert_path": testdata("sp-cert.pem")
+    });
+    let idp = frontend_with(serde_json::Map::from_iter([(
+        "metadata_signer".to_string(),
+        metadata_signer.clone(),
+    )]));
+    let sp = tunnelbana_plugins::saml2_backend::Saml2Backend::build(&build_ctx(
+        "SP",
+        serde_json::json!({
+            "sp_key_path": testdata("idp-key.pem"),
+            "sp_cert_path": testdata("idp-cert.pem"),
+            "idp_entity_id": IDP_ENTITY,
+            "idp_sso_url": "https://proxy.example.com/IdP/sso",
+            "idp_cert_path": testdata("idp-cert.pem"),
+            "metadata_signer": metadata_signer,
+            "security": "permissive"
+        }),
+    ))
+    .unwrap();
+
+    let mut idp_ctx = Context::new(HttpRequestData::default(), State::new());
+    let idp_xml = match idp.handle_endpoint(&mut idp_ctx, "metadata").await.unwrap() {
+        FrontendAction::Respond(response) => String::from_utf8(response.body).unwrap(),
+        _ => panic!("expected frontend metadata response"),
+    };
+    let mut sp_ctx = Context::new(HttpRequestData::default(), State::new());
+    let sp_xml = match sp.handle_endpoint(&mut sp_ctx, "metadata").await.unwrap() {
+        BackendAction::Respond(response) => String::from_utf8(response.body).unwrap(),
+        _ => panic!("expected backend metadata response"),
+    };
+
+    assert_metadata_signature(&idp_xml, &testdata("sp-cert.pem"));
+    assert_metadata_signature(&sp_xml, &testdata("sp-cert.pem"));
+    assert_ne!(parse_entity(&idp_xml).id, parse_entity(&sp_xml).id);
+
+    // The entities' operational certificate is deliberately different from
+    // the publisher certificate and must not verify either metadata signature.
+    for xml in [&idp_xml, &sp_xml] {
+        assert!(matches!(
+            verifier_for_certificate(&testdata("idp-cert.pem")).verify_enveloped(xml),
+            Ok(gamlastan::crypto::VerifyResult::Invalid { .. }) | Err(_)
+        ));
+    }
+}
+
+#[test]
+fn metadata_signer_rejects_a_mismatched_key_and_certificate_at_startup() {
+    let result = tunnelbana_plugins::saml2_frontend::Saml2Frontend::build(&build_ctx(
+        "IdP",
+        serde_json::json!({
+            "idp_key_path": testdata("idp-key.pem"),
+            "idp_cert_path": testdata("idp-cert.pem"),
+            "metadata": { "local": [testdata("sp-metadata.xml")] },
+            "metadata_signer": {
+                "key_path": testdata("sp-key.pem"),
+                "cert_path": testdata("idp-cert.pem")
+            }
+        }),
+    ));
+    assert!(
+        result.is_err(),
+        "mismatched metadata key pair must fail startup"
+    );
 }
 
 // ---------------------------------------------------------------------------
