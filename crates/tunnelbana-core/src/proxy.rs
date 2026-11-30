@@ -652,6 +652,7 @@ impl Proxy {
         {
             ResponsePipelineAction::Continue(response) => response,
             ResponsePipelineAction::Respond(_) => {
+                ctx.state.delete = true;
                 return Err(Error::Authn(
                     "local authentication with a deferred session commit cannot be suspended"
                         .into(),
