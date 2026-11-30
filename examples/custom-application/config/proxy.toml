@@ -1,0 +1,31 @@
+# UNSAFE DEVELOPMENT-ONLY CONFIGURATION. Never deploy this identity chooser.
+base_url = "http://127.0.0.1:8080"
+state_encryption_key = "unsafe-example-state-key-32-bytes-minimum"
+cookie_name = "TB_EXAMPLE_FLOW"
+cookie_secure = false
+cookie_same_site = "Lax"
+attributes = "attributes.toml"
+
+[[frontend]]
+type = "oidc"
+name = "oidc"
+
+[frontend.config]
+signing_key_path = "examples/custom-application/config/demo-signing-key.pem"
+signing_algorithm = "ES256"
+signing_key_id = "unsafe-demo-key"
+
+[[frontend.config.clients]]
+client_id = "example-public-client"
+client_name = "Unsafe local callback demo"
+redirect_uris = ["http://127.0.0.1:9000/callback"]
+response_types = ["code"]
+grant_types = ["authorization_code"]
+token_endpoint_auth_method = "none"
+scope = "openid profile email"
+subject_type = "public"
+
+[[microservice]]
+type = "example_local_login"
+name = "local-login"
+

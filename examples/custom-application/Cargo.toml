@@ -1,0 +1,22 @@
+[package]
+name = "tunnelbana-custom-app-example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tunnelbana-runtime = { package = "tunnelbana", path = "../../crates/tunnelbana" }
+anyhow.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+time.workspace = true
+
+[dev-dependencies]
+tunnelbana-plugins = { path = "../../crates/tunnelbana-plugins" }
+

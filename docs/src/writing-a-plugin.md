@@ -50,6 +50,8 @@ pub trait MicroService: Send + Sync {
     /// Optional verified upstream identity; default: normal login.
     async fn try_authenticate(&self, ctx: &mut Context, request: &InternalData)
         -> Result<Option<InternalData>> { Ok(None) }
+    async fn authenticate_locally(&self, ctx: &mut Context, request: &InternalData)
+        -> Result<LocalAuthenticationAction> { Ok(LocalAuthenticationAction::Continue) }
     async fn process_response(&self, ctx: &mut Context, data: InternalData) -> Result<InternalData>;
     async fn process_response_action(&self, ctx: &mut Context, data: InternalData)
         -> Result<MicroServiceResponseAction>;
@@ -79,6 +81,16 @@ pub enum MicroServiceAction {
     Respond(Response),                       // a finished HTTP response (e.g. a consent page)
     ResumeRequest { request: InternalData }, // resume the request-path pipeline
     ResumeResponse { response: InternalData }, // resume the response-path pipeline
+    CompleteAuthentication { response: InternalData }, // finish this service's local flow
+    CompleteAuthenticationWithCommit { // finish, then publish reusable application state
+        response: InternalData,
+        commit: Box<dyn LocalAuthenticationCommit>,
+    },
+}
+pub enum LocalAuthenticationAction {
+    Continue,
+    Authenticated(InternalData),
+    Respond(Response),
 }
 pub enum MicroServiceResponseAction {
     Continue(InternalData), // keep running response services
@@ -98,6 +110,31 @@ routing decorations such as `KEY_TARGET_ENTITYID`) before returning it.
 `ResumeResponse` is the symmetric callback action for a service that suspended
 `process_response_action`; the proxy resumes with only later response services
 and then invokes the originating frontend.
+
+`authenticate_locally` is called only when no backend is selected, after all
+request transforms. `Authenticated` starts the full response pipeline at zero.
+`Respond` starts an interactive flow unless the request is passive. Its callback
+must be an endpoint of the same service and return `CompleteAuthentication`.
+The proxy restores the original requester, consumes the encrypted one-time
+continuation marker, and rejects unsolicited, wrong-service, or replayed
+completion. Marker retention covers the configured state-cookie lifetime and
+accepted clock skew, including process-lifetime retention for non-expiring
+cookies. The process-local store rejects new completions after 4096 live markers
+rather than evicting replay protection. Local authenticators should additionally
+bind their own callback fields (for example with a constant-time compared nonce)
+because their form inputs remain application-specific.
+
+A local authenticator that creates reusable application state, such as a login
+session, must prepare that state and return
+`CompleteAuthenticationWithCommit`. The proxy calls its
+`LocalAuthenticationCommit` only after it accepts the continuation, accepts the
+response pipeline result, and successfully seals the resulting flow state. The
+commit returns the session cookies to emit. It must validate capacity and other
+fallible conditions before changing its store, and must leave no usable session
+when it returns an error. `CompleteAuthentication` remains appropriate for
+stateless completion. Starting any new frontend authentication transaction with
+the same flow cookie invalidates an older pending local continuation before
+request-path policy runs.
 
 ## Supporting types
 

@@ -6,6 +6,14 @@ members = [
     "crates/tunnelbana-plugins",
     "crates/tunnelbana-python",
     "crates/tunnelbana",
+    "examples/custom-application",
+]
+default-members = [
+    "crates/tunnelbana-core",
+    "crates/tunnelbana-oidc",
+    "crates/tunnelbana-plugins",
+    "crates/tunnelbana-python",
+    "crates/tunnelbana",
 ]
 exclude = ["vendor/pythonize"]
 

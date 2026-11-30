@@ -4665,8 +4665,10 @@ dependencies = [
  "async-trait",
  "flate2",
  "grindvakt",
+ "hex",
  "hkdf",
  "jose-rs",
+ "rand 0.10.3",
  "regex",
  "serde",
  "serde_json",
@@ -4675,6 +4677,22 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "tunnelbana-custom-app-example"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "hex",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "subtle",
+ "time",
+ "tunnelbana",
+ "tunnelbana-plugins",
 ]
 
 [[package]]

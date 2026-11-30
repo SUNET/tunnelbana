@@ -10,15 +10,114 @@ use crate::error::{Error, Result};
 use crate::http::{HttpRequestData, Response};
 use crate::internal::InternalData;
 use crate::plugin::{
-    Backend, BackendAction, Frontend, FrontendAction, MicroService, MicroServiceAction,
-    MicroServiceResponseAction,
+    Backend, BackendAction, BuildContext, Frontend, FrontendAction, FrontendAuthnOutcome,
+    LocalAuthenticationAction, LocalAuthenticationCommit, MicroService, MicroServiceAction,
+    MicroServiceResponseAction, Registry,
 };
 use crate::router::{ModuleKind, Router};
 use crate::state::StateSealer;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Key within the base state namespace recording the originating frontend.
 const KEY_TARGET_FRONTEND: &str = "target_frontend";
+const KEY_LOCAL_AUTHENTICATION: &str = "local_authentication";
+
+/// Maximum number of live local-authentication completion markers retained by
+/// one proxy process. Once full, new completions fail closed; live markers are
+/// never evicted because that would make their captured cookies replayable.
+const MAX_LOCAL_COMPLETION_MARKERS: usize = 4096;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LocalAuthenticationMarker {
+    id: String,
+    microservice: String,
+    requester: Option<String>,
+    requester_name: Vec<String>,
+}
+
+enum ResponsePipelineAction {
+    Continue(InternalData),
+    Respond(Response),
+}
+
+/// Assemble a [`Proxy`] directly from configuration and shared runtime services.
+///
+/// Frontends, backends, and micro-services are constructed in their TOML
+/// declaration order. The builder is web-framework agnostic; an embedding
+/// runtime supplies the attribute mapper and outbound HTTP client.
+pub struct ProxyBuilder {
+    config: crate::config::ProxyConfig,
+    registry: Registry,
+    attribute_mapper: Arc<crate::attributes::AttributeMapper>,
+    http_client: Arc<dyn crate::http::HttpClient>,
+}
+
+impl ProxyBuilder {
+    /// Create a proxy builder using already-initialized shared services.
+    ///
+    /// The registry is consumed so every configured module is guaranteed to
+    /// use this exact constructor/type universe.
+    pub fn new(
+        config: crate::config::ProxyConfig,
+        registry: Registry,
+        attribute_mapper: Arc<crate::attributes::AttributeMapper>,
+        http_client: Arc<dyn crate::http::HttpClient>,
+    ) -> Self {
+        Self {
+            config,
+            registry,
+            attribute_mapper,
+            http_client,
+        }
+    }
+
+    /// Instantiate configured modules in declaration order and build the proxy.
+    ///
+    /// Empty backend lists are valid; matching requests are offered to local
+    /// authentication hooks instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a configured type is unregistered, plugin
+    /// construction fails, or expanded plugin configuration is invalid.
+    pub fn build(self) -> Result<Proxy> {
+        let config = self.config;
+        let make_context = |name: &str, plugin_config: serde_json::Value| BuildContext {
+            name: name.to_string(),
+            base_url: config.base_url.clone(),
+            config: plugin_config,
+            attribute_mapper: self.attribute_mapper.clone(),
+            http_client: self.http_client.clone(),
+            secret: config.state_encryption_key.clone(),
+            previous_secrets: config.previous_state_encryption_keys.clone(),
+        };
+
+        let mut frontends = Vec::with_capacity(config.frontends.len());
+        for plugin in &config.frontends {
+            let context = make_context(&plugin.name, config.plugin_config_json(plugin)?);
+            frontends.push(self.registry.build_frontend(&plugin.kind, &context)?);
+        }
+        let mut backends = Vec::with_capacity(config.backends.len());
+        for plugin in &config.backends {
+            let context = make_context(&plugin.name, config.plugin_config_json(plugin)?);
+            backends.push(self.registry.build_backend(&plugin.kind, &context)?);
+        }
+        let mut microservices = Vec::with_capacity(config.microservices.len());
+        for plugin in &config.microservices {
+            let context = make_context(&plugin.name, plugin.config_json());
+            microservices.push(self.registry.build_microservice(&plugin.kind, &context)?);
+        }
+
+        let ttl = (config.state_cookie_max_age != 0).then_some(config.state_cookie_max_age);
+        let sealer = StateSealer::new(&config.state_encryption_key, config.cookie_name)
+            .with_secure(config.cookie_secure)
+            .with_same_site(config.cookie_same_site)
+            .with_ttl_seconds(ttl)
+            .with_previous_secrets(&config.previous_state_encryption_keys);
+        Ok(Proxy::new(frontends, backends, microservices, sealer))
+    }
+}
 
 /// A fully assembled proxy ready to serve requests.
 pub struct Proxy {
@@ -30,6 +129,11 @@ pub struct Proxy {
     sealer: StateSealer,
     /// Default backend used when none is pinned by the frontend or a micro-service.
     default_backend: Option<String>,
+    /// Process-local replay protection for backendless completion markers.
+    local_completions: crate::cache::TtlCache<()>,
+    /// Matches the encrypted flow cookie lifetime so an old cookie cannot
+    /// become replayable while it is still accepted.
+    local_completion_ttl: u64,
 }
 
 impl Proxy {
@@ -40,6 +144,16 @@ impl Proxy {
         microservices: Vec<Box<dyn MicroService>>,
         sealer: StateSealer,
     ) -> Self {
+        // The supplied sealer is the authority for cookie validity, including
+        // direct construction that bypasses ProxyBuilder. Non-expiring cookies
+        // require process-lifetime replay records, bounded by the hard cap.
+        let local_completion_ttl = sealer
+            .ttl_seconds()
+            // A cookie issued by a worker whose clock is ahead remains
+            // acceptable through the configured skew window. Retain its
+            // marker through that entire accepted lifetime too.
+            .map(|ttl| ttl.saturating_add(crate::state::MAX_IAT_SKEW_SECONDS))
+            .unwrap_or(u64::MAX);
         let backend_names: Vec<String> = backends.iter().map(|b| b.name().to_string()).collect();
         let default_backend = backend_names.first().cloned();
 
@@ -75,6 +189,8 @@ impl Proxy {
             router,
             sealer,
             default_backend,
+            local_completions: crate::cache::TtlCache::new(local_completion_ttl),
+            local_completion_ttl,
         }
     }
 
@@ -113,8 +229,51 @@ impl Proxy {
         // ACS return) that can never resume. Fail the request explicitly and
         // clear the broken state instead.
         match self.sealer.seal(&ctx.state) {
-            Ok(cookie) => response.headers.push(("set-cookie".to_string(), cookie)),
+            Ok(cookie) => {
+                if let Some(commit) = ctx.local_authentication_commit.take() {
+                    match commit.commit().await {
+                        Ok(cookies) => ctx.set_cookies.extend(cookies),
+                        Err(e) => {
+                            // The flow was accepted but application session
+                            // publication failed. Reject it without exposing a
+                            // session cookie and seal the already-consumed flow
+                            // state into the error response.
+                            response = self.render_error(&mut ctx, e).await;
+                            match self.sealer.seal(&ctx.state) {
+                                Ok(error_cookie) => response
+                                    .headers
+                                    .push(("set-cookie".to_string(), error_cookie)),
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        "failed to seal state after authentication commit error"
+                                    );
+                                    response = Response::text(500, "request failed");
+                                    let mut cleared = crate::state::State::new();
+                                    cleared.delete = true;
+                                    if let Ok(cleared_cookie) = self.sealer.seal(&cleared) {
+                                        response
+                                            .headers
+                                            .push(("set-cookie".to_string(), cleared_cookie));
+                                    }
+                                }
+                            }
+                            response.headers.extend(
+                                ctx.set_cookies
+                                    .into_iter()
+                                    .map(|cookie| ("set-cookie".to_string(), cookie)),
+                            );
+                            return response;
+                        }
+                    }
+                }
+                response.headers.push(("set-cookie".to_string(), cookie));
+            }
             Err(e) => {
+                // A deferred session commit is intentionally dropped here:
+                // no reusable application session may outlive a response that
+                // the proxy could not finalize.
+                ctx.local_authentication_commit.take();
                 tracing::error!(error = %e, "failed to seal state cookie; failing the request");
                 response = Response::text(500, "request failed");
                 let mut cleared = crate::state::State::new();
@@ -184,8 +343,71 @@ impl Proxy {
                     MicroServiceAction::ResumeResponse { response } => {
                         self.finish_response(ctx, response, idx + 1).await
                     }
+                    MicroServiceAction::CompleteAuthentication { response } => {
+                        self.complete_local_authentication(ctx, &m.module, response, None)
+                            .await
+                    }
+                    MicroServiceAction::CompleteAuthenticationWithCommit { response, commit } => {
+                        self.complete_local_authentication(ctx, &m.module, response, Some(commit))
+                            .await
+                    }
                 }
             }
+        }
+    }
+
+    /// Validate and consume a backendless continuation, then render its
+    /// authentication response through the normal response pipeline.
+    async fn complete_local_authentication(
+        &self,
+        ctx: &mut Context,
+        module: &str,
+        mut response: InternalData,
+        commit: Option<Box<dyn LocalAuthenticationCommit>>,
+    ) -> Result<Response> {
+        let marker = ctx
+            .state
+            .take_value(STATE_KEY_BASE, KEY_LOCAL_AUTHENTICATION)
+            .ok_or_else(|| {
+                Error::State("local authentication completion was not requested".into())
+            })?;
+        let marker: LocalAuthenticationMarker = serde_json::from_value(marker)
+            .map_err(|_| Error::State("invalid local authentication marker".into()))?;
+        if marker.microservice != module {
+            return Err(Error::State(
+                "local authentication completed by the wrong service".into(),
+            ));
+        }
+        // Cookie deletion alone cannot prevent replay of a captured
+        // pre-completion cookie. Atomically retain every accepted marker for
+        // the flow-cookie lifetime.
+        if !self.local_completions.put_if_absent_bounded(
+            marker.id,
+            (),
+            self.local_completion_ttl,
+            MAX_LOCAL_COMPLETION_MARKERS,
+        ) {
+            return Err(Error::State(
+                "local authentication completion was already consumed or replay protection is unavailable".into(),
+            ));
+        }
+        let frontend_name = ctx
+            .state
+            .get_str(STATE_KEY_BASE, KEY_TARGET_FRONTEND)
+            .ok_or_else(|| Error::State("completion without an originating frontend".into()))?;
+        ctx.target_frontend = Some(frontend_name);
+        response.requester = marker.requester;
+        response.requester_name = marker.requester_name;
+        let Some(commit) = commit else {
+            return self.finish_response(ctx, response, 0).await;
+        };
+
+        match self.finish_response_for_commit(ctx, response, 0).await? {
+            FrontendAuthnOutcome::Completed(rendered) => {
+                ctx.local_authentication_commit = Some(commit);
+                Ok(rendered)
+            }
+            FrontendAuthnOutcome::Rejected(rendered) => Ok(rendered),
         }
     }
 
@@ -207,6 +429,13 @@ impl Proxy {
                 request,
                 target_backend,
             } => {
+                // A frontend may already have replaced its saved protocol
+                // request before request-path policy runs. Invalidate any
+                // continuation from the preceding transaction now, so a
+                // later policy failure cannot leave that older challenge
+                // usable with the newly stored frontend state.
+                ctx.state
+                    .take_value(STATE_KEY_BASE, KEY_LOCAL_AUTHENTICATION);
                 // Record requester + originating frontend for the return path.
                 if let Some(req) = request.requester.clone() {
                     ctx.set_requester(&req);
@@ -249,8 +478,10 @@ impl Proxy {
         // Select backend: explicit pin > micro-service pin > default.
         let backend_name = pinned_backend
             .or_else(|| ctx.target_backend.clone())
-            .or_else(|| self.default_backend.clone())
-            .ok_or_else(|| Error::Config("no backend configured".into()))?;
+            .or_else(|| self.default_backend.clone());
+        let Some(backend_name) = backend_name else {
+            return self.authenticate_locally(ctx, &request).await;
+        };
         ctx.target_backend = Some(backend_name.clone());
         let backend = self
             .backends
@@ -298,6 +529,47 @@ impl Proxy {
         backend.start_auth(ctx, request).await
     }
 
+    /// Run backendless authentication hooks in configured order.
+    async fn authenticate_locally(
+        &self,
+        ctx: &mut Context,
+        request: &InternalData,
+    ) -> Result<Response> {
+        for microservice in &self.microservices {
+            match microservice.authenticate_locally(ctx, request).await? {
+                LocalAuthenticationAction::Continue => {}
+                LocalAuthenticationAction::Authenticated(mut response) => {
+                    response.requester = ctx.requester().or_else(|| request.requester.clone());
+                    response.requester_name = request.requester_name.clone();
+                    return self.finish_response(ctx, response, 0).await;
+                }
+                LocalAuthenticationAction::Respond(response) => {
+                    if request.is_passive {
+                        ctx.mark_interaction_required();
+                        return Err(Error::Authn(
+                            "local authentication requires user interaction".into(),
+                        ));
+                    }
+                    let marker = LocalAuthenticationMarker {
+                        id: hex::encode(rand::random::<[u8; 32]>()),
+                        microservice: microservice.name().to_string(),
+                        requester: request.requester.clone(),
+                        requester_name: request.requester_name.clone(),
+                    };
+                    ctx.state.set_value(
+                        STATE_KEY_BASE,
+                        KEY_LOCAL_AUTHENTICATION,
+                        serde_json::to_value(marker)?,
+                    );
+                    return Ok(response);
+                }
+            }
+        }
+        Err(Error::Authn(
+            "no backend or local authenticator handled the request".into(),
+        ))
+    }
+
     async fn dispatch_backend(
         &self,
         ctx: &mut Context,
@@ -338,9 +610,80 @@ impl Proxy {
     async fn finish_response(
         &self,
         ctx: &mut Context,
-        mut response: InternalData,
+        response: InternalData,
         start_index: usize,
     ) -> Result<Response> {
+        let response = match self
+            .run_response_pipeline(ctx, response, start_index)
+            .await?
+        {
+            ResponsePipelineAction::Continue(response) => response,
+            ResponsePipelineAction::Respond(response) => return Ok(response),
+        };
+        let frontend_name = ctx
+            .target_frontend
+            .clone()
+            .or_else(|| ctx.state.get_str(STATE_KEY_BASE, KEY_TARGET_FRONTEND))
+            .ok_or_else(|| Error::State("no originating frontend in state".into()))?;
+        ctx.target_frontend = Some(frontend_name.clone());
+        let frontend = self
+            .frontends
+            .get(&frontend_name)
+            .ok_or(Error::UnknownModule(frontend_name))?;
+        let rendered = frontend.handle_authn_response(ctx, response).await?;
+        // Session complete - clear the state cookie. Interrupted response
+        // chains deliberately retain it until their callback resumes here.
+        ctx.state.delete = true;
+        Ok(rendered)
+    }
+
+    /// Finish a response whose successful completion would publish reusable
+    /// application state. Such a response cannot be suspended because the
+    /// deferred commit cannot be serialized into the continuation cookie.
+    async fn finish_response_for_commit(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+        start_index: usize,
+    ) -> Result<FrontendAuthnOutcome> {
+        let response = match self
+            .run_response_pipeline(ctx, response, start_index)
+            .await?
+        {
+            ResponsePipelineAction::Continue(response) => response,
+            ResponsePipelineAction::Respond(_) => {
+                ctx.state.delete = true;
+                return Err(Error::Authn(
+                    "local authentication with a deferred session commit cannot be suspended"
+                        .into(),
+                ));
+            }
+        };
+        let frontend_name = ctx
+            .target_frontend
+            .clone()
+            .or_else(|| ctx.state.get_str(STATE_KEY_BASE, KEY_TARGET_FRONTEND))
+            .ok_or_else(|| Error::State("no originating frontend in state".into()))?;
+        ctx.target_frontend = Some(frontend_name.clone());
+        let frontend = self
+            .frontends
+            .get(&frontend_name)
+            .ok_or(Error::UnknownModule(frontend_name))?;
+        let outcome = frontend
+            .handle_authn_response_outcome(ctx, response)
+            .await?;
+        ctx.state.delete = true;
+        Ok(outcome)
+    }
+
+    /// Run response micro-services and retain whether they completed the
+    /// pipeline or returned an interactive continuation response.
+    async fn run_response_pipeline(
+        &self,
+        ctx: &mut Context,
+        mut response: InternalData,
+        start_index: usize,
+    ) -> Result<ResponsePipelineAction> {
         let protected = ctx.verified_oidc.take().map(|claims| {
             (
                 claims,
@@ -357,7 +700,9 @@ impl Proxy {
                         "verified OIDC response cannot be suspended".into(),
                     ));
                 }
-                MicroServiceResponseAction::Respond(http) => return Ok(http),
+                MicroServiceResponseAction::Respond(http) => {
+                    return Ok(ResponsePipelineAction::Respond(http));
+                }
             }
         }
 
@@ -369,21 +714,7 @@ impl Proxy {
         } else {
             ctx.verified_oidc = None;
         }
-        let frontend_name = ctx
-            .target_frontend
-            .clone()
-            .or_else(|| ctx.state.get_str(STATE_KEY_BASE, KEY_TARGET_FRONTEND))
-            .ok_or_else(|| Error::State("no originating frontend in state".into()))?;
-        ctx.target_frontend = Some(frontend_name.clone());
-        let frontend = self
-            .frontends
-            .get(&frontend_name)
-            .ok_or(Error::UnknownModule(frontend_name))?;
-        let rendered = frontend.handle_authn_response(ctx, response).await?;
-        // Session complete — clear the state cookie. Interrupted response
-        // chains deliberately retain it until their callback resumes here.
-        ctx.state.delete = true;
-        Ok(rendered)
+        Ok(ResponsePipelineAction::Continue(response))
     }
 
     /// Render an error, preferring an error-redirect decoration, then the
@@ -443,6 +774,31 @@ mod tests {
     use super::*;
     use crate::context::KEY_ERROR_REDIRECT;
     use crate::state::State;
+
+    #[test]
+    fn proxy_new_derives_replay_retention_from_the_supplied_sealer() {
+        let finite_ttl = crate::state::DEFAULT_TTL_SECONDS + 600;
+        let finite = Proxy::new(
+            vec![],
+            vec![],
+            vec![],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+                .with_ttl_seconds(Some(finite_ttl)),
+        );
+        assert_eq!(
+            finite.local_completion_ttl,
+            finite_ttl + crate::state::MAX_IAT_SKEW_SECONDS
+        );
+
+        let non_expiring = Proxy::new(
+            vec![],
+            vec![],
+            vec![],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+                .with_ttl_seconds(None),
+        );
+        assert_eq!(non_expiring.local_completion_ttl, u64::MAX);
+    }
 
     #[test]
     fn error_redirect_validation_accepts_only_absolute_http_urls() {
@@ -1086,5 +1442,780 @@ mod tests {
         assert_eq!(body, "request failed");
         // No internal error detail (e.g. the unbound path) leaks to the client.
         assert!(!body.contains("no/such/route"));
+    }
+
+    struct LocalFrontend;
+
+    #[async_trait::async_trait]
+    impl Frontend for LocalFrontend {
+        fn name(&self) -> &str {
+            "frontend"
+        }
+
+        fn register_endpoints(&self, _backend_names: &[String]) -> Vec<crate::plugin::Route> {
+            vec![
+                crate::plugin::Route::exact("login", "login"),
+                crate::plugin::Route::exact("login-other", "login-other"),
+                crate::plugin::Route::exact("passive", "passive"),
+            ]
+        }
+
+        async fn handle_endpoint(
+            &self,
+            _ctx: &mut Context,
+            route_id: &str,
+        ) -> Result<FrontendAction> {
+            Ok(FrontendAction::StartAuth {
+                request: InternalData {
+                    requester: Some("rp".into()),
+                    requester_name: vec!["Example RP".into()],
+                    is_passive: route_id == "passive",
+                    ..Default::default()
+                },
+                target_backend: None,
+            })
+        }
+
+        async fn handle_authn_response(
+            &self,
+            _ctx: &mut Context,
+            response: InternalData,
+        ) -> Result<Response> {
+            Ok(Response::text(
+                200,
+                format!(
+                    "{}:{}",
+                    response.requester.as_deref().unwrap_or("missing"),
+                    response.subject_id.as_deref().unwrap_or("missing")
+                ),
+            ))
+        }
+
+        async fn handle_backend_error(
+            &self,
+            ctx: &mut Context,
+            _error: &Error,
+        ) -> Result<Response> {
+            Ok(Response::text(
+                400,
+                if ctx.interaction_required() {
+                    "interaction-required"
+                } else {
+                    "authentication-failed"
+                },
+            ))
+        }
+    }
+
+    struct RejectingLocalFrontend;
+
+    #[async_trait::async_trait]
+    impl Frontend for RejectingLocalFrontend {
+        fn name(&self) -> &str {
+            "frontend"
+        }
+
+        fn register_endpoints(&self, backend_names: &[String]) -> Vec<crate::plugin::Route> {
+            LocalFrontend.register_endpoints(backend_names)
+        }
+
+        async fn handle_endpoint(
+            &self,
+            ctx: &mut Context,
+            route_id: &str,
+        ) -> Result<FrontendAction> {
+            LocalFrontend.handle_endpoint(ctx, route_id).await
+        }
+
+        async fn handle_authn_response(
+            &self,
+            _ctx: &mut Context,
+            _response: InternalData,
+        ) -> Result<Response> {
+            Ok(Response::text(400, "authorization-rejected"))
+        }
+
+        async fn handle_authn_response_outcome(
+            &self,
+            ctx: &mut Context,
+            response: InternalData,
+        ) -> Result<FrontendAuthnOutcome> {
+            self.handle_authn_response(ctx, response)
+                .await
+                .map(FrontendAuthnOutcome::Rejected)
+        }
+
+        async fn handle_backend_error(&self, ctx: &mut Context, error: &Error) -> Result<Response> {
+            LocalFrontend.handle_backend_error(ctx, error).await
+        }
+    }
+
+    struct LocalAuthenticator {
+        name: &'static str,
+        interactive: bool,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MicroService for LocalAuthenticator {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        async fn authenticate_locally(
+            &self,
+            _ctx: &mut Context,
+            _request: &InternalData,
+        ) -> Result<LocalAuthenticationAction> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("auth:{}", self.name));
+            if self.interactive {
+                Ok(LocalAuthenticationAction::Respond(Response::text(
+                    200, "chooser",
+                )))
+            } else {
+                Ok(LocalAuthenticationAction::Authenticated(InternalData {
+                    subject_id: Some("immediate".into()),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        async fn process_response(
+            &self,
+            _ctx: &mut Context,
+            data: InternalData,
+        ) -> Result<InternalData> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("response:{}", self.name));
+            Ok(data)
+        }
+
+        fn register_endpoints(&self) -> Vec<crate::plugin::Route> {
+            vec![crate::plugin::Route::exact(
+                format!("{}/complete", self.name),
+                "complete",
+            )]
+        }
+
+        async fn handle_endpoint(
+            &self,
+            _ctx: &mut Context,
+            _route_id: &str,
+        ) -> Result<MicroServiceAction> {
+            Ok(MicroServiceAction::CompleteAuthentication {
+                response: InternalData {
+                    subject_id: Some("completed".into()),
+                    ..Default::default()
+                },
+            })
+        }
+    }
+
+    struct RecordingLocalAuthenticationCommit {
+        called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::plugin::LocalAuthenticationCommit for RecordingLocalAuthenticationCommit {
+        async fn commit(self: Box<Self>) -> Result<Vec<String>> {
+            self.called.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![
+                "TB_APP_SESSION=accepted; Path=/; HttpOnly; SameSite=Lax".into(),
+            ])
+        }
+    }
+
+    struct StagedLocalAuthenticator {
+        commit_called: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl MicroService for StagedLocalAuthenticator {
+        fn name(&self) -> &str {
+            "staged-owner"
+        }
+
+        async fn authenticate_locally(
+            &self,
+            _ctx: &mut Context,
+            _request: &InternalData,
+        ) -> Result<LocalAuthenticationAction> {
+            Ok(LocalAuthenticationAction::Respond(Response::text(
+                200, "chooser",
+            )))
+        }
+
+        fn register_endpoints(&self) -> Vec<crate::plugin::Route> {
+            vec![crate::plugin::Route::exact(
+                "staged-owner/complete",
+                "complete",
+            )]
+        }
+
+        async fn handle_endpoint(
+            &self,
+            _ctx: &mut Context,
+            _route_id: &str,
+        ) -> Result<MicroServiceAction> {
+            Ok(MicroServiceAction::CompleteAuthenticationWithCommit {
+                response: InternalData {
+                    subject_id: Some("completed".into()),
+                    ..Default::default()
+                },
+                commit: Box::new(RecordingLocalAuthenticationCommit {
+                    called: Arc::clone(&self.commit_called),
+                }),
+            })
+        }
+    }
+
+    struct SuspendingResponseService;
+
+    #[async_trait::async_trait]
+    impl MicroService for SuspendingResponseService {
+        fn name(&self) -> &str {
+            "suspending-response"
+        }
+
+        async fn process_response_action(
+            &self,
+            _ctx: &mut Context,
+            _data: InternalData,
+        ) -> Result<MicroServiceResponseAction> {
+            Ok(MicroServiceResponseAction::Respond(Response::text(
+                200, "step-up",
+            )))
+        }
+    }
+
+    fn response_cookie(response: &Response, name: &str) -> String {
+        response
+            .headers
+            .iter()
+            .find(|(header, _)| header == "set-cookie")
+            .and_then(|(_, value)| value.split(';').next())
+            .and_then(|pair| pair.split_once('='))
+            .filter(|(cookie_name, _)| *cookie_name == name)
+            .map(|(_, value)| value.to_string())
+            .unwrap()
+    }
+
+    fn request_with_cookie(path: &str, name: &str, value: &str) -> HttpRequestData {
+        let mut request = HttpRequestData {
+            path: path.into(),
+            ..Default::default()
+        };
+        request.cookies.insert(name.into(), value.into());
+        request
+    }
+
+    #[tokio::test]
+    async fn local_authentication_immediate_runs_full_response_pipeline() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![
+                Box::new(LocalAuthenticator {
+                    name: "first",
+                    interactive: false,
+                    calls: calls.clone(),
+                }),
+                Box::new(LocalAuthenticator {
+                    name: "second",
+                    interactive: true,
+                    calls: calls.clone(),
+                }),
+            ],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE"),
+        );
+        let response = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(response.body, b"rp:immediate");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "auth:first".to_string(),
+                "response:first".to_string(),
+                "response:second".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_local_authentication_completes_once_and_only_by_owner() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE");
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![
+                Box::new(LocalAuthenticator {
+                    name: "owner",
+                    interactive: true,
+                    calls: calls.clone(),
+                }),
+                Box::new(LocalAuthenticator {
+                    name: "wrong",
+                    interactive: true,
+                    calls,
+                }),
+            ],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(chooser.body, b"chooser");
+        let flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        let unsolicited = proxy
+            .run(HttpRequestData {
+                path: "owner/complete".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(unsolicited.status, 500);
+
+        let wrong = proxy
+            .run(request_with_cookie(
+                "wrong/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+        assert_eq!(wrong.status, 400);
+        assert_eq!(wrong.body, b"authentication-failed");
+
+        let completed = proxy
+            .run(request_with_cookie(
+                "owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+        assert_eq!(completed.body, b"rp:completed");
+
+        let replay = proxy
+            .run(request_with_cookie(
+                "owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+        assert_eq!(replay.status, 400);
+        assert_eq!(replay.body, b"authentication-failed");
+    }
+
+    #[tokio::test]
+    async fn starting_new_frontend_transaction_invalidates_old_local_completion() {
+        struct RejectSecondTransaction;
+
+        #[async_trait::async_trait]
+        impl MicroService for RejectSecondTransaction {
+            fn name(&self) -> &str {
+                "reject-second"
+            }
+
+            async fn process_request(
+                &self,
+                ctx: &mut Context,
+                request: InternalData,
+            ) -> Result<InternalData> {
+                if ctx.path() == "login-other" {
+                    return Err(Error::Authn("second transaction rejected".into()));
+                }
+                Ok(request)
+            }
+        }
+
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE");
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![
+                Box::new(RejectSecondTransaction),
+                Box::new(LocalAuthenticator {
+                    name: "owner",
+                    interactive: true,
+                    calls: Default::default(),
+                }),
+            ],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let first_flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        // Reuse the flow cookie for another authorization transaction. Its
+        // request policy fails before a new local challenge can be issued.
+        let rejected = proxy
+            .run(request_with_cookie(
+                "login-other",
+                &cookie_name,
+                &first_flow_cookie,
+            ))
+            .await;
+        assert_eq!(rejected.status, 400);
+        let rejected_flow_cookie = response_cookie(&rejected, &cookie_name);
+
+        // The rejected transaction's updated cookie must not retain the old
+        // continuation marker and complete against its replaced frontend state.
+        let stale_completion = proxy
+            .run(request_with_cookie(
+                "owner/complete",
+                &cookie_name,
+                &rejected_flow_cookie,
+            ))
+            .await;
+        assert_eq!(stale_completion.status, 400);
+        assert_eq!(stale_completion.body, b"authentication-failed");
+    }
+
+    #[tokio::test]
+    async fn local_authentication_completion_fails_closed_when_replay_cache_is_full() {
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+            .with_ttl_seconds(None);
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![Box::new(LocalAuthenticator {
+                name: "owner",
+                interactive: true,
+                calls: Default::default(),
+            })],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        // Fill the cache with live records. The pending marker in the cookie
+        // has a different random ID, so completing it would require eviction
+        // unless the proxy rejects the request.
+        for index in 0..MAX_LOCAL_COMPLETION_MARKERS {
+            assert!(proxy.local_completions.put_if_absent_bounded(
+                format!("occupied-{index}"),
+                (),
+                u64::MAX,
+                MAX_LOCAL_COMPLETION_MARKERS,
+            ));
+        }
+        let completed = proxy
+            .run(request_with_cookie(
+                "owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+
+        assert_eq!(completed.status, 400);
+        assert_eq!(completed.body, b"authentication-failed");
+        assert_eq!(proxy.local_completions.len(), MAX_LOCAL_COMPLETION_MARKERS);
+        assert!(proxy.local_completions.get("occupied-0").is_some());
+    }
+
+    #[tokio::test]
+    async fn staged_completion_commits_only_after_core_acceptance() {
+        let accepted_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE");
+        let accepted_cookie_name = accepted_sealer.cookie_name().to_string();
+        let accepted_proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![Box::new(StagedLocalAuthenticator {
+                commit_called: Arc::clone(&accepted_commit),
+            })],
+            accepted_sealer,
+        );
+        let chooser = accepted_proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &accepted_cookie_name);
+        let accepted = accepted_proxy
+            .run(request_with_cookie(
+                "staged-owner/complete",
+                &accepted_cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+        assert_eq!(accepted.status, 200);
+        assert!(accepted_commit.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(accepted.headers.iter().any(|(name, value)| {
+            name == "set-cookie" && value.starts_with("TB_APP_SESSION=accepted;")
+        }));
+
+        let rejected_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected_sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+            .with_ttl_seconds(None);
+        let rejected_cookie_name = rejected_sealer.cookie_name().to_string();
+        let rejected_proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![Box::new(StagedLocalAuthenticator {
+                commit_called: Arc::clone(&rejected_commit),
+            })],
+            rejected_sealer,
+        );
+        let chooser = rejected_proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &rejected_cookie_name);
+        for index in 0..MAX_LOCAL_COMPLETION_MARKERS {
+            assert!(rejected_proxy.local_completions.put_if_absent_bounded(
+                format!("occupied-{index}"),
+                (),
+                u64::MAX,
+                MAX_LOCAL_COMPLETION_MARKERS,
+            ));
+        }
+        let rejected = rejected_proxy
+            .run(request_with_cookie(
+                "staged-owner/complete",
+                &rejected_cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+        assert_eq!(rejected.status, 400);
+        assert!(!rejected_commit.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(rejected.headers.iter().all(|(name, value)| {
+            name != "set-cookie" || !value.starts_with("TB_APP_SESSION=")
+        }));
+    }
+
+    #[tokio::test]
+    async fn staged_completion_does_not_commit_rejected_frontend_response() {
+        let commit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE");
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(RejectingLocalFrontend)],
+            vec![],
+            vec![Box::new(StagedLocalAuthenticator {
+                commit_called: Arc::clone(&commit_called),
+            })],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        let rejected = proxy
+            .run(request_with_cookie(
+                "staged-owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+
+        assert_eq!(rejected.status, 400);
+        assert_eq!(rejected.body, b"authorization-rejected");
+        assert!(!commit_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(rejected.headers.iter().all(|(name, value)| {
+            name != "set-cookie" || !value.starts_with("TB_APP_SESSION=")
+        }));
+    }
+
+    #[tokio::test]
+    async fn staged_completion_rejects_suspended_response_pipeline() {
+        let commit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE");
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![
+                Box::new(StagedLocalAuthenticator {
+                    commit_called: Arc::clone(&commit_called),
+                }),
+                Box::new(SuspendingResponseService),
+            ],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        let rejected = proxy
+            .run(request_with_cookie(
+                "staged-owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+
+        assert_eq!(rejected.status, 400);
+        assert_eq!(rejected.body, b"authentication-failed");
+        assert!(!commit_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(rejected.headers.iter().all(|(name, value)| {
+            name != "set-cookie" || !value.starts_with("TB_APP_SESSION=")
+        }));
+    }
+
+    #[tokio::test]
+    async fn passive_and_unhandled_backendless_requests_fail_closed() {
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![Box::new(LocalAuthenticator {
+                name: "interactive",
+                interactive: true,
+                calls: Default::default(),
+            })],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE"),
+        );
+        let passive = proxy
+            .run(HttpRequestData {
+                path: "passive".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(passive.status, 400);
+        assert_eq!(passive.body, b"interaction-required");
+
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE"),
+        );
+        let unhandled = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(unhandled.status, 400);
+        assert_eq!(unhandled.body, b"authentication-failed");
+    }
+
+    struct BuilderFrontend {
+        name: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Frontend for BuilderFrontend {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn register_endpoints(&self, _backend_names: &[String]) -> Vec<crate::plugin::Route> {
+            vec![crate::plugin::Route::exact("collision", "route")]
+        }
+        async fn handle_endpoint(
+            &self,
+            _ctx: &mut Context,
+            _route_id: &str,
+        ) -> Result<FrontendAction> {
+            Ok(FrontendAction::Respond(Response::text(
+                200,
+                self.name.clone(),
+            )))
+        }
+        async fn handle_authn_response(
+            &self,
+            _ctx: &mut Context,
+            _response: InternalData,
+        ) -> Result<Response> {
+            Ok(Response::new(200))
+        }
+        async fn handle_backend_error(
+            &self,
+            _ctx: &mut Context,
+            _error: &Error,
+        ) -> Result<Response> {
+            Ok(Response::new(400))
+        }
+    }
+
+    fn build_test_frontend(context: &BuildContext) -> Result<Box<dyn Frontend>> {
+        Ok(Box::new(BuilderFrontend {
+            name: context.name.clone(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn proxy_builder_preserves_order_cookie_settings_and_empty_backends() {
+        let config = crate::config::ProxyConfig::from_str(
+            r#"
+                base_url = "http://localhost"
+                state_encryption_key = "a-32-byte-or-longer-test-secret!!"
+                cookie_name = "BUILDER_STATE"
+                cookie_secure = false
+                cookie_same_site = "Lax"
+
+                [[frontend]]
+                type = "test"
+                name = "first"
+
+                [[frontend]]
+                type = "test"
+                name = "second"
+            "#,
+        )
+        .unwrap();
+        let mut registry = Registry::new();
+        registry.register_frontend("test", build_test_frontend);
+        let proxy = ProxyBuilder::new(
+            config,
+            registry,
+            Arc::new(crate::attributes::AttributeMapper::default()),
+            Arc::new(crate::plugin::NullHttpClient),
+        )
+        .build()
+        .unwrap();
+        assert!(proxy.backends.is_empty());
+        let response = proxy
+            .run(HttpRequestData {
+                path: "collision".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(response.body, b"first");
+        let cookie = response
+            .headers
+            .iter()
+            .find(|(name, _)| name == "set-cookie")
+            .map(|(_, value)| value.as_str())
+            .unwrap();
+        assert!(cookie.starts_with("BUILDER_STATE="));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert!(!cookie.contains("Secure"));
     }
 }

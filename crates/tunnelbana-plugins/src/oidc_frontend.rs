@@ -9,7 +9,9 @@ use tunnelbana_core::context::Context;
 use tunnelbana_core::error::{Error, Result};
 use tunnelbana_core::http::Response;
 use tunnelbana_core::internal::InternalData;
-use tunnelbana_core::plugin::{BuildContext, Frontend, FrontendAction, Route};
+use tunnelbana_core::plugin::{
+    BuildContext, Frontend, FrontendAction, FrontendAuthnOutcome, Route,
+};
 use tunnelbana_oidc::client::{Client, InMemoryClientStore};
 use tunnelbana_oidc::metadata::ProviderMetadata;
 use tunnelbana_oidc::oauth_error::{OAuthError, OAuthErrorCode};
@@ -168,44 +170,12 @@ impl OidcFrontend {
     fn route(&self, suffix: &str) -> String {
         format!("{}/{}", self.name, suffix)
     }
-}
 
-#[async_trait]
-impl Frontend for OidcFrontend {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn register_endpoints(&self, _backend_names: &[String]) -> Vec<Route> {
-        vec![
-            Route::exact(self.route(".well-known/openid-configuration"), "discovery"),
-            Route::exact(self.route("jwks"), "jwks"),
-            Route::exact(self.route("authorization"), "authorization"),
-            Route::exact(self.route("token"), "token"),
-            Route::exact(self.route("userinfo"), "userinfo"),
-        ]
-    }
-
-    async fn handle_endpoint(&self, ctx: &mut Context, route_id: &str) -> Result<FrontendAction> {
-        match route_id {
-            "discovery" => Ok(FrontendAction::Respond(Response::json(
-                &self.provider.discovery_document(),
-            )?)),
-            "jwks" => Ok(FrontendAction::Respond(Response::json(
-                &self.provider.jwks_document(),
-            )?)),
-            "authorization" => self.handle_authorization(ctx).await,
-            "token" => Ok(FrontendAction::Respond(self.handle_token(ctx).await)),
-            "userinfo" => Ok(FrontendAction::Respond(self.handle_userinfo(ctx).await)),
-            other => Err(Error::NoBoundEndpoint(other.to_string())),
-        }
-    }
-
-    async fn handle_authn_response(
+    async fn render_authn_response(
         &self,
         ctx: &mut Context,
         response: InternalData,
-    ) -> Result<Response> {
+    ) -> Result<FrontendAuthnOutcome> {
         let req = self
             .load_authz_request(ctx)
             .ok_or_else(|| Error::State("no in-flight authorization request".into()))?;
@@ -257,14 +227,62 @@ impl Frontend for OidcFrontend {
                 .await
         };
         match result {
-            Ok(r) => Ok(r),
-            Err(error) => {
-                Ok(
-                    crate::oidc_common::authorization_error_response(&self.provider, &req, error)
-                        .await,
-                )
-            }
+            Ok(response) => Ok(FrontendAuthnOutcome::Completed(response)),
+            Err(error) => Ok(FrontendAuthnOutcome::Rejected(
+                crate::oidc_common::authorization_error_response(&self.provider, &req, error).await,
+            )),
         }
+    }
+}
+
+#[async_trait]
+impl Frontend for OidcFrontend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn register_endpoints(&self, _backend_names: &[String]) -> Vec<Route> {
+        vec![
+            Route::exact(self.route(".well-known/openid-configuration"), "discovery"),
+            Route::exact(self.route("jwks"), "jwks"),
+            Route::exact(self.route("authorization"), "authorization"),
+            Route::exact(self.route("token"), "token"),
+            Route::exact(self.route("userinfo"), "userinfo"),
+        ]
+    }
+
+    async fn handle_endpoint(&self, ctx: &mut Context, route_id: &str) -> Result<FrontendAction> {
+        match route_id {
+            "discovery" => Ok(FrontendAction::Respond(Response::json(
+                &self.provider.discovery_document(),
+            )?)),
+            "jwks" => Ok(FrontendAction::Respond(Response::json(
+                &self.provider.jwks_document(),
+            )?)),
+            "authorization" => self.handle_authorization(ctx).await,
+            "token" => Ok(FrontendAction::Respond(self.handle_token(ctx).await)),
+            "userinfo" => Ok(FrontendAction::Respond(self.handle_userinfo(ctx).await)),
+            other => Err(Error::NoBoundEndpoint(other.to_string())),
+        }
+    }
+
+    async fn handle_authn_response(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<Response> {
+        Ok(self
+            .render_authn_response(ctx, response)
+            .await?
+            .into_response())
+    }
+
+    async fn handle_authn_response_outcome(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<FrontendAuthnOutcome> {
+        self.render_authn_response(ctx, response).await
     }
 
     async fn handle_backend_error(&self, ctx: &mut Context, error: &Error) -> Result<Response> {

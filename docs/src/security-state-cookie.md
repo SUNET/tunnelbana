@@ -57,6 +57,15 @@ the remaining lifetime as `Max-Age`; ordinary requests cannot turn expiry into
 a sliding window. This bounds the replay window on the single-use flow
 secrets (`state`, `nonce`, `code_verifier`) the cookie carries.
 
+Backendless interactive authentication additionally records each consumed
+continuation marker for this lifetime plus the accepted clock-skew window.
+Setting `state_cookie_max_age = 0` makes those replay records live for the
+process lifetime. Their process-local cache is capped at 4096 live markers and
+fails closed on new completions when full; it never evicts a marker whose
+cookie can still be accepted. A process restart loses this replay history, so a
+captured cookie that is still valid can be used again; avoid non-expiring state
+cookies for production local-authentication flows.
+
 ## Algorithm pinning and key rotation
 
 - **Algorithm pinning.** Unseal decrypts with an explicit allow-list

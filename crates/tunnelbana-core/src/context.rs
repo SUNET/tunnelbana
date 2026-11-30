@@ -92,6 +92,10 @@ pub struct Context {
     // Kept outside decorations so a plugin returning decorations cannot mark
     // an operator restriction as eligible for downstream-to-upstream translation.
     request_derived_acrs: Vec<Option<String>>,
+    /// Application-side authentication state awaiting successful proxy
+    /// response finalization. Only the proxy may install or execute it.
+    pub(crate) local_authentication_commit:
+        Option<Box<dyn crate::plugin::LocalAuthenticationCommit>>,
     pub set_cookies: Vec<String>,
 }
 
@@ -105,6 +109,7 @@ impl Context {
             state,
             decorations: BTreeMap::new(),
             request_derived_acrs: Vec::new(),
+            local_authentication_commit: None,
             set_cookies: Vec::new(),
         }
     }

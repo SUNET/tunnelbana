@@ -1,0 +1,18 @@
+# UNSAFE DEVELOPMENT-ONLY attribute release for fictional example.test users.
+user_id_from_attrs = ["mail"]
+
+[attributes.name]
+openid = ["name"]
+
+[attributes.mail]
+openid = ["email"]
+
+[attributes.affiliation]
+openid = ["affiliation"]
+
+[attributes.roles]
+openid = ["roles"]
+
+[attributes.groups]
+openid = ["groups"]
+

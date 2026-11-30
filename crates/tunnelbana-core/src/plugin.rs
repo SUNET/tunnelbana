@@ -77,6 +77,28 @@ pub enum FrontendAction {
     },
 }
 
+/// Whether rendering an authenticated identity completed or rejected the
+/// downstream protocol transaction.
+///
+/// Frontends that convert protocol issuance failures into an ordinary HTTP
+/// response must report [`Self::Rejected`]. The proxy uses this distinction
+/// before publishing deferred application-session state.
+pub enum FrontendAuthnOutcome {
+    /// The frontend successfully completed the authentication transaction.
+    Completed(Response),
+    /// The frontend rendered a protocol-safe rejection response.
+    Rejected(Response),
+}
+
+impl FrontendAuthnOutcome {
+    /// Return the rendered HTTP response regardless of the classified outcome.
+    pub fn into_response(self) -> Response {
+        match self {
+            Self::Completed(response) | Self::Rejected(response) => response,
+        }
+    }
+}
+
 /// What a backend endpoint produced.
 pub enum BackendAction {
     /// A complete HTTP response (e.g. SP metadata).
@@ -99,6 +121,55 @@ pub enum MicroServiceAction {
     /// response. The proxy runs response micro-services *after* the resuming
     /// service and then renders through the originating frontend.
     ResumeResponse { response: InternalData },
+    /// Complete a backendless interactive authentication previously started
+    /// by this same micro-service. The proxy validates and consumes the
+    /// encrypted continuation marker before accepting the response, restores
+    /// the original requester, and starts the response pipeline at index zero.
+    /// This variant is for stateless completion; use
+    /// [`Self::CompleteAuthenticationWithCommit`] when completion creates a
+    /// reusable application session.
+    CompleteAuthentication { response: InternalData },
+    /// Complete backendless authentication and atomically publish application
+    /// session state only after the proxy has accepted and finalized it.
+    ///
+    /// Use this variant when completing authentication creates reusable state
+    /// outside the encrypted flow cookie. The proxy invokes `commit` only
+    /// after validating the continuation, rendering the frontend response,
+    /// and successfully sealing the resulting flow state.
+    CompleteAuthenticationWithCommit {
+        /// The authenticated identity to send through the response pipeline.
+        response: InternalData,
+        /// The application-side state change to publish after finalization.
+        commit: Box<dyn LocalAuthenticationCommit>,
+    },
+}
+
+/// A deferred application-side commit for backendless authentication.
+///
+/// Implementations should perform all fallible validation before mutating
+/// reusable state. On success, returned cookie values are appended as
+/// `Set-Cookie` headers. The proxy drops the commit without calling it when
+/// continuation validation, response processing, or state sealing fails.
+#[async_trait::async_trait]
+pub trait LocalAuthenticationCommit: Send + Sync {
+    /// Publish the prepared authenticated session and return its cookies.
+    ///
+    /// # Errors
+    ///
+    /// Returning an error rejects the authentication response. Implementations
+    /// must not leave a usable session behind when returning an error.
+    async fn commit(self: Box<Self>) -> Result<Vec<String>>;
+}
+
+/// Result of a backendless authentication attempt by a micro-service.
+pub enum LocalAuthenticationAction {
+    /// This service did not handle the request; try the next service.
+    Continue,
+    /// Authentication completed without browser interaction.
+    Authenticated(InternalData),
+    /// Suspend the flow and return an interactive response. The proxy rejects
+    /// this action when the request prohibits interaction.
+    Respond(Response),
 }
 
 /// What a response-path micro-service produced.
@@ -129,6 +200,23 @@ pub trait Frontend: Send + Sync {
         ctx: &mut Context,
         response: InternalData,
     ) -> Result<Response>;
+
+    /// Render an authentication response while classifying its protocol
+    /// outcome for a deferred application-session commit.
+    ///
+    /// The default preserves the established contract where `Ok` means that
+    /// the frontend completed the transaction. Frontends that catch issuance
+    /// errors and render them as protocol responses must override this method
+    /// and return [`FrontendAuthnOutcome::Rejected`] for those responses.
+    async fn handle_authn_response_outcome(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<FrontendAuthnOutcome> {
+        self.handle_authn_response(ctx, response)
+            .await
+            .map(FrontendAuthnOutcome::Completed)
+    }
 
     /// Render an error back to the downstream RP/SP.
     async fn handle_backend_error(
@@ -186,6 +274,21 @@ pub trait MicroService: Send + Sync {
         _request: &InternalData,
     ) -> Result<Option<InternalData>> {
         Ok(None)
+    }
+
+    /// Authenticate a request when the proxy has no selected backend.
+    ///
+    /// Hooks run after every request transformation and in configured
+    /// micro-service order. An authenticated identity enters the complete
+    /// response pipeline. An interactive response may be completed only by an
+    /// endpoint of this same service. The default declines to handle the
+    /// request.
+    async fn authenticate_locally(
+        &self,
+        _ctx: &mut Context,
+        _request: &InternalData,
+    ) -> Result<LocalAuthenticationAction> {
+        Ok(LocalAuthenticationAction::Continue)
     }
 
     /// Transform the response-path internal data (backend → frontend).

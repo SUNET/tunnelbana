@@ -53,7 +53,7 @@ const MAX_INFLATED_BYTES: usize = 64 * 1024;
 /// A state cookie dated further into the future than this is rejected rather
 /// than having its age clamped to zero, which would let a forged `iat` extend
 /// a cookie's effective lifetime.
-const MAX_IAT_SKEW_SECONDS: u64 = 60;
+pub(crate) const MAX_IAT_SKEW_SECONDS: u64 = 60;
 
 /// HKDF salt and info for state-key derivation. Fixed, public domain-separation
 /// constants — they bind the derived key to this specific use.
@@ -122,6 +122,24 @@ impl State {
     /// Fetch an arbitrary JSON value within a namespace.
     pub fn get_value(&self, namespace: &str, key: &str) -> Option<&Value> {
         self.data.get(namespace)?.as_object()?.get(key)
+    }
+
+    /// Remove and return an arbitrary value within a namespace.
+    ///
+    /// The namespace itself is removed when this was its last value. This is
+    /// useful for consume-once flow state because the next sealed cookie no
+    /// longer carries either the value or an empty container.
+    pub fn take_value(&mut self, namespace: &str, key: &str) -> Option<Value> {
+        let value = self.data.get_mut(namespace)?.as_object_mut()?.remove(key);
+        if self
+            .data
+            .get(namespace)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            self.data.remove(namespace);
+        }
+        value
     }
 
     /// Discard protocol data when replacing a flow cookie with a transaction handle.
@@ -284,6 +302,16 @@ impl StateSealer {
     pub fn with_ttl_seconds(mut self, ttl_seconds: Option<u64>) -> Self {
         self.ttl_seconds = ttl_seconds.filter(|&t| t > 0);
         self
+    }
+
+    /// Return the effective maximum lifetime of sealed state.
+    ///
+    /// `None` means that neither server-side freshness validation nor a cookie
+    /// `Max-Age` is applied. Runtime replay stores use this value so their
+    /// retention cannot become shorter than the lifetime of an accepted flow
+    /// cookie.
+    pub fn ttl_seconds(&self) -> Option<u64> {
+        self.ttl_seconds
     }
 
     /// Register additional, decryption-only secrets (previous keys retained to
