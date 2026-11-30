@@ -22,6 +22,11 @@ use std::sync::Arc;
 const KEY_TARGET_FRONTEND: &str = "target_frontend";
 const KEY_LOCAL_AUTHENTICATION: &str = "local_authentication";
 
+/// Maximum number of live local-authentication completion markers retained by
+/// one proxy process. Once full, new completions fail closed; live markers are
+/// never evicted because that would make their captured cookies replayable.
+const MAX_LOCAL_COMPLETION_MARKERS: usize = 4096;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LocalAuthenticationMarker {
     id: String,
@@ -99,14 +104,12 @@ impl ProxyBuilder {
         }
 
         let ttl = (config.state_cookie_max_age != 0).then_some(config.state_cookie_max_age);
-        let completion_ttl = ttl.unwrap_or(u64::MAX);
         let sealer = StateSealer::new(&config.state_encryption_key, config.cookie_name)
             .with_secure(config.cookie_secure)
             .with_same_site(config.cookie_same_site)
             .with_ttl_seconds(ttl)
             .with_previous_secrets(&config.previous_state_encryption_keys);
-        Ok(Proxy::new(frontends, backends, microservices, sealer)
-            .with_local_completion_ttl(completion_ttl))
+        Ok(Proxy::new(frontends, backends, microservices, sealer))
     }
 }
 
@@ -135,6 +138,16 @@ impl Proxy {
         microservices: Vec<Box<dyn MicroService>>,
         sealer: StateSealer,
     ) -> Self {
+        // The supplied sealer is the authority for cookie validity, including
+        // direct construction that bypasses ProxyBuilder. Non-expiring cookies
+        // require process-lifetime replay records, bounded by the hard cap.
+        let local_completion_ttl = sealer
+            .ttl_seconds()
+            // A cookie issued by a worker whose clock is ahead remains
+            // acceptable through the configured skew window. Retain its
+            // marker through that entire accepted lifetime too.
+            .map(|ttl| ttl.saturating_add(crate::state::MAX_IAT_SKEW_SECONDS))
+            .unwrap_or(u64::MAX);
         let backend_names: Vec<String> = backends.iter().map(|b| b.name().to_string()).collect();
         let default_backend = backend_names.first().cloned();
 
@@ -170,15 +183,9 @@ impl Proxy {
             router,
             sealer,
             default_backend,
-            local_completions: crate::cache::TtlCache::new(crate::state::DEFAULT_TTL_SECONDS),
-            local_completion_ttl: crate::state::DEFAULT_TTL_SECONDS,
+            local_completions: crate::cache::TtlCache::new(local_completion_ttl),
+            local_completion_ttl,
         }
-    }
-
-    fn with_local_completion_ttl(mut self, ttl: u64) -> Self {
-        self.local_completions = crate::cache::TtlCache::new(ttl);
-        self.local_completion_ttl = ttl;
-        self
     }
 
     pub fn sealer(&self) -> &StateSealer {
@@ -308,13 +315,14 @@ impl Proxy {
                         // Cookie deletion alone cannot prevent replay of a
                         // captured pre-completion cookie. Atomically retain
                         // every accepted marker for the flow-cookie lifetime.
-                        if !self.local_completions.put_if_absent(
+                        if !self.local_completions.put_if_absent_bounded(
                             marker.id,
                             (),
                             self.local_completion_ttl,
+                            MAX_LOCAL_COMPLETION_MARKERS,
                         ) {
                             return Err(Error::State(
-                                "local authentication completion was already consumed".into(),
+                                "local authentication completion was already consumed or replay protection is unavailable".into(),
                             ));
                         }
                         let frontend_name = ctx
@@ -630,6 +638,31 @@ mod tests {
     use super::*;
     use crate::context::KEY_ERROR_REDIRECT;
     use crate::state::State;
+
+    #[test]
+    fn proxy_new_derives_replay_retention_from_the_supplied_sealer() {
+        let finite_ttl = crate::state::DEFAULT_TTL_SECONDS + 600;
+        let finite = Proxy::new(
+            vec![],
+            vec![],
+            vec![],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+                .with_ttl_seconds(Some(finite_ttl)),
+        );
+        assert_eq!(
+            finite.local_completion_ttl,
+            finite_ttl + crate::state::MAX_IAT_SKEW_SECONDS
+        );
+
+        let non_expiring = Proxy::new(
+            vec![],
+            vec![],
+            vec![],
+            StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+                .with_ttl_seconds(None),
+        );
+        assert_eq!(non_expiring.local_completion_ttl, u64::MAX);
+    }
 
     #[test]
     fn error_redirect_validation_accepts_only_absolute_http_urls() {
@@ -1528,6 +1561,54 @@ mod tests {
             .await;
         assert_eq!(replay.status, 400);
         assert_eq!(replay.body, b"authentication-failed");
+    }
+
+    #[tokio::test]
+    async fn local_authentication_completion_fails_closed_when_replay_cache_is_full() {
+        let sealer = StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+            .with_ttl_seconds(None);
+        let cookie_name = sealer.cookie_name().to_string();
+        let proxy = Proxy::new(
+            vec![Box::new(LocalFrontend)],
+            vec![],
+            vec![Box::new(LocalAuthenticator {
+                name: "owner",
+                interactive: true,
+                calls: Default::default(),
+            })],
+            sealer,
+        );
+        let chooser = proxy
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let flow_cookie = response_cookie(&chooser, &cookie_name);
+
+        // Fill the cache with live records. The pending marker in the cookie
+        // has a different random ID, so completing it would require eviction
+        // unless the proxy rejects the request.
+        for index in 0..MAX_LOCAL_COMPLETION_MARKERS {
+            assert!(proxy.local_completions.put_if_absent_bounded(
+                format!("occupied-{index}"),
+                (),
+                u64::MAX,
+                MAX_LOCAL_COMPLETION_MARKERS,
+            ));
+        }
+        let completed = proxy
+            .run(request_with_cookie(
+                "owner/complete",
+                &cookie_name,
+                &flow_cookie,
+            ))
+            .await;
+
+        assert_eq!(completed.status, 400);
+        assert_eq!(completed.body, b"authentication-failed");
+        assert_eq!(proxy.local_completions.len(), MAX_LOCAL_COMPLETION_MARKERS);
+        assert!(proxy.local_completions.get("occupied-0").is_some());
     }
 
     #[tokio::test]

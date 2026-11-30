@@ -53,7 +53,7 @@ const MAX_INFLATED_BYTES: usize = 64 * 1024;
 /// A state cookie dated further into the future than this is rejected rather
 /// than having its age clamped to zero, which would let a forged `iat` extend
 /// a cookie's effective lifetime.
-const MAX_IAT_SKEW_SECONDS: u64 = 60;
+pub(crate) const MAX_IAT_SKEW_SECONDS: u64 = 60;
 
 /// HKDF salt and info for state-key derivation. Fixed, public domain-separation
 /// constants — they bind the derived key to this specific use.
@@ -302,6 +302,16 @@ impl StateSealer {
     pub fn with_ttl_seconds(mut self, ttl_seconds: Option<u64>) -> Self {
         self.ttl_seconds = ttl_seconds.filter(|&t| t > 0);
         self
+    }
+
+    /// Return the effective maximum lifetime of sealed state.
+    ///
+    /// `None` means that neither server-side freshness validation nor a cookie
+    /// `Max-Age` is applied. Runtime replay stores use this value so their
+    /// retention cannot become shorter than the lifetime of an accepted flow
+    /// cookie.
+    pub fn ttl_seconds(&self) -> Option<u64> {
+        self.ttl_seconds
     }
 
     /// Register additional, decryption-only secrets (previous keys retained to

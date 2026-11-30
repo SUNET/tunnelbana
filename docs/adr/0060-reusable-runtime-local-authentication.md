@@ -21,7 +21,12 @@ response pipeline at index zero and are rebound to the original requester.
 Interactive continuation state records a random marker, service name, and
 requester in the encrypted flow cookie. Only the recorded service can complete
 it. A bounded process-local TTL replay cache atomically consumes marker IDs, so
-resending an old encrypted cookie fails. Passive flows reject interactive
+resending an old encrypted cookie fails. Replay retention is derived from the
+supplied state sealer for both builder-created and directly-created proxies. A
+finite cookie lifetime gives records that TTL plus the accepted clock-skew
+window; a non-expiring cookie gives records process-lifetime retention. The
+cache holds at most 4096 live markers and rejects new completions when full
+instead of evicting a still-replayable marker. Passive flows reject interactive
 responses and use the frontend's normal interaction-required error. No handler
 means failure, never anonymous success.
 
@@ -39,7 +44,13 @@ only selects the config path, enables tracing, and runs the builder.
   retains ownership of passive error rendering.
 - Replay state for interactive completion is process-local. Multi-process local
   authenticators would need a shared atomic continuation store before being
-  appropriate for production.
+  appropriate for production. A restart also loses consumed markers; a
+  captured cookie that remains valid can then be replayed against the new
+  process.
+- Non-expiring state cookies can keep replay markers for the process lifetime.
+  The hard capacity bound prevents memory growth, but a full cache rejects new
+  interactive completions until records expire. With non-expiring cookies,
+  only a restart clears capacity, and it also clears the replay history.
 - The example chooser remains explicitly unsafe: it demonstrates composition,
   not an authentication method.
 

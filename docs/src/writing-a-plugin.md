@@ -113,9 +113,12 @@ request transforms. `Authenticated` starts the full response pipeline at zero.
 must be an endpoint of the same service and return `CompleteAuthentication`.
 The proxy restores the original requester, consumes the encrypted one-time
 continuation marker, and rejects unsolicited, wrong-service, or replayed
-completion. Local authenticators should additionally bind their own callback
-fields (for example with a constant-time compared nonce) because their form
-inputs remain application-specific.
+completion. Marker retention covers the configured state-cookie lifetime and
+accepted clock skew, including process-lifetime retention for non-expiring
+cookies. The process-local store rejects new completions after 4096 live markers
+rather than evicting replay protection. Local authenticators should additionally
+bind their own callback fields (for example with a constant-time compared nonce)
+because their form inputs remain application-specific.
 
 ## Supporting types
 

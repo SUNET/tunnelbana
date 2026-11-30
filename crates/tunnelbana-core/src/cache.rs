@@ -159,6 +159,47 @@ where
         true
     }
 
+    /// Atomically insert a value only when its key is absent and capacity is
+    /// available.
+    ///
+    /// Expired entries are removed before the capacity check. Live entries are
+    /// never evicted to make room: returning `false` makes replay-sensitive
+    /// callers fail closed without forgetting an accepted marker. A poisoned
+    /// lock is also reported as `false` because freshness cannot be proven.
+    pub fn put_if_absent_bounded(
+        &self,
+        key: impl Into<String>,
+        value: V,
+        ttl: u64,
+        max_entries: usize,
+    ) -> bool {
+        let now = now_secs();
+        let Ok(mut guard) = self.inner.write() else {
+            tracing::error!("TtlCache lock poisoned in put_if_absent_bounded; failing closed");
+            return false;
+        };
+        let key = key.into();
+        if guard.get(&key).is_some_and(|entry| entry.expires_at > now) {
+            return false;
+        }
+
+        // Capacity is a security boundary for non-expiring records. Sweep
+        // eagerly while holding the same lock used for the subsequent insert,
+        // so concurrent callers cannot all observe a free final slot.
+        guard.retain(|_, entry| entry.expires_at > now);
+        if guard.len() >= max_entries {
+            return false;
+        }
+        guard.insert(
+            key,
+            Entry {
+                value,
+                expires_at: now.saturating_add(ttl),
+            },
+        );
+        true
+    }
+
     /// Keys whose entries expire within `window` seconds (refresh candidates).
     pub fn expiring_within(&self, window: u64) -> Vec<String> {
         let cutoff = now_secs() + window;
@@ -261,6 +302,29 @@ mod tests {
         // An expired key is re-insertable.
         assert!(cache.put_if_absent("jti-2", (), 0));
         assert!(cache.put_if_absent("jti-2", (), 60));
+    }
+
+    #[test]
+    fn bounded_insert_rejects_at_capacity_without_evicting_live_entries() {
+        let cache: TtlCache<()> = TtlCache::new(60);
+        assert!(cache.put_if_absent_bounded("first", (), 60, 2));
+        assert!(cache.put_if_absent_bounded("second", (), 60, 2));
+        assert!(!cache.put_if_absent_bounded("third", (), 60, 2));
+
+        assert!(cache.get("first").is_some());
+        assert!(cache.get("second").is_some());
+        assert!(cache.get("third").is_none());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn bounded_insert_reclaims_expired_capacity() {
+        let cache: TtlCache<()> = TtlCache::new(60);
+        assert!(cache.put_if_absent_bounded("expired", (), 0, 1));
+        assert!(cache.put_if_absent_bounded("replacement", (), 60, 1));
+        assert!(cache.get("expired").is_none());
+        assert!(cache.get("replacement").is_some());
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

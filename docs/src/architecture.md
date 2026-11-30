@@ -94,11 +94,15 @@ identity enters the complete response pipeline at index zero. An interactive
 response records the service name, requester, and a random single-use marker in
 encrypted flow state. Only that service may return
 `CompleteAuthentication`; the process-local replay cache consumes the marker
-before the response pipeline runs. Passive requests never receive interactive
-HTML: the frontend renders its ordinary interaction-required protocol error.
-An unhandled backendless request fails closed. This protocol-neutral contract
-is intended for embedded applications; the shipped example is deliberately
-unsafe and development-only.
+before the response pipeline runs and retains it for the state cookie's
+configured lifetime plus the accepted clock-skew window. The cache has a hard
+limit of 4096 live markers; when it is full, new completions fail closed without
+evicting replay records. With a non-expiring state cookie, consumed markers
+remain live for the process lifetime. Passive requests never receive
+interactive HTML: the frontend renders its ordinary interaction-required
+protocol error. An unhandled backendless request fails closed. This
+protocol-neutral contract is intended for embedded applications; the shipped
+example is deliberately unsafe and development-only.
 
 ## Plugin kinds
 
