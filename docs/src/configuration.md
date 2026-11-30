@@ -13,6 +13,11 @@ TUNNELBANA_BIND=0.0.0.0:8080 tunnelbana config/proxy.toml
 The container image also accepts `TUNNELBANA_HEALTHCHECK_URL` for its curl probe;
 this does not configure the server listener.
 
+| Environment variable | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `TUNNELBANA_BIND` | No | Binary: `127.0.0.1:8080`; container: `0.0.0.0:8080` | Listener address used by the server for HTTP or HTTPS. |
+| `TUNNELBANA_HEALTHCHECK_URL` | No | `http://127.0.0.1:8080/health` | URL used only by the container image's curl health check. |
+
 ## Top-level keys
 
 ```toml
@@ -47,6 +52,12 @@ index_html           = "index.html"                  # optional, custom landing 
 | `attributes` | | - | Path to the [attribute map](#the-attribute-map). Without it, no attribute translation happens. |
 | `cache_dir` | | - | Directory for cache persistence snapshots (e.g. federation metadata). |
 | `index_html` | | - | Path to a custom HTML file served verbatim at `/`. Without it, a [built-in landing page](#the-index-page) is served. |
+| `logging` | | built-in defaults | [Logging settings](#logging). |
+| `tls` | | - | [Inbound TLS settings](#inbound-tls-and-certificate-renewal). Omit the table to serve plain HTTP. |
+| `python` | Conditional | - | [Embedded Python settings](#embedded-python). Required when any Python micro-service is configured. |
+| `frontend` | | `[]` | Array of [frontend modules](#frontend-options). |
+| `backend` | | `[]` | Array of [backend modules](#backend-options). |
+| `microservice` | | `[]` | Array of micro-service modules, run in file order; see the [micro-service reference](built-in-plugins.md#micro-services). |
 
 Starting with 0.5.1, the shared outbound HTTP client uses Reqwest 0.13 and
 platform certificate verification. Install trusted CA certificates in the system
@@ -64,6 +75,11 @@ in tunnelbana, add:
 cert_path = "../keys/fullchain.pem"
 key_path = "../keys/privkey.pem"
 ```
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `tls.cert_path` | Yes | - | PEM certificate chain in leaf-first order. Relative paths are resolved against the main config file. |
+| `tls.key_path` | Yes | - | One unencrypted PKCS#1, PKCS#8, or SEC1 private key matching the leaf certificate. |
 
 Place this top-level table after scalar settings such as `base_url` and
 `state_encryption_key`, and outside any plugin's configuration. For a main file
@@ -268,6 +284,25 @@ level  = "info,tunnelbana=debug"   # a tracing EnvFilter directive
 format = "json"                     # "pretty" (default) or "json"
 ```
 
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `logging.level` | No | `info` | Tracing `EnvFilter` directive. |
+| `logging.format` | No | `pretty` | Log output format: `pretty` or `json`. |
+
+### Embedded Python
+
+The `[python]` table controls the shared embedded CPython runtime. It is needed
+only when a `python` micro-service is configured. See [Writing embedded Python
+micro-services](python-microservices.md) for the class contract and deployment
+requirements.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `python.module_path` | Yes | - | Sole application import directory added to Python's search path; absolute or relative to `proxy.toml`. |
+| `python.venv` | No | - | Virtual-environment directory adopted by the embedded interpreter. |
+| `python.max_concurrent_calls` | No | `16` | Maximum Python calls admitted across all Python micro-services. Must be positive. |
+| `python.call_timeout_seconds` | No | `30` | Total deadline for permit acquisition and synchronous execution. Must be positive. |
+
 ## Modules: frontends, backends, micro-services
 
 Each module is an array-of-tables entry. The `type` selects a registered
@@ -294,9 +329,273 @@ name = "filter"
   allowed = ["mail", "givenname", "surname", "edupersonprincipalname"]
 ```
 
+Every `[[frontend]]`, `[[backend]]`, and `[[microservice]]` entry uses the same
+module envelope:
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `type` | Yes | - | Registered plugin type. |
+| `name` | Yes | - | Unique instance name used as the URL prefix and state namespace. |
+| `config` | No | `{}` | Inline plugin-specific TOML table. |
+| `include` | No | - | File, relative to the main config file, that replaces the whole inline `config` table. |
+
 You may list multiple frontends, backends and micro-services. Micro-services run
-in the order listed. The per-plugin `config` keys are documented in the
-[built-in plugin reference](built-in-plugins.md).
+in the order listed. The complete frontend and backend key tables are below;
+examples, security notes, runtime behavior, and micro-service settings remain in
+the [built-in plugin reference](built-in-plugins.md).
+
+### Shared option shapes
+
+The protocol tables below are the complete key reference. The longer examples,
+security notes, and runtime behavior remain in the [built-in plugin
+reference](built-in-plugins.md).
+
+Where a row says "one key source", configure exactly one of the three source
+keys below. The algorithm and key ID modify whichever source is selected.
+
+| Key suffix | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `signing_key_path` | One key source | - | PEM/DER private-key file. |
+| `signing_jwk` | One key source | - | Inline private JWK table. |
+| `signing_jwk_path` | One key source | - | File containing one private JWK. |
+| `signing_algorithm` | No | inferred | JOSE signing algorithm. Inference supports RSA, P-256, P-384, and Ed25519 keys; configure it explicitly for PQC keys. |
+| `signing_key_id` | No | key's `kid` | JWK `kid` published or placed in protected headers. |
+
+Inline `[[frontend.config.clients]]` entries and entries in `clients_file` use
+the same schema:
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `client_id` | Yes | - | Unique client identifier. |
+| `client_secret` | Conditional | - | Secret for `client_secret_basic` or `client_secret_post`. |
+| `redirect_uris` | No | `[]` | Registered redirect URIs. Authorization-code clients need at least one usable URI. |
+| `response_types` | No | `["code"]` | Allowed OAuth response types. |
+| `grant_types` | No | `["authorization_code"]` | Allowed grants; add `refresh_token` or `client_credentials` when needed. |
+| `token_endpoint_auth_method` | No | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, `none`, or `private_key_jwt`. |
+| `jwks` | Conditional | - | Client public JWKS for assertions, request objects, and response encryption. |
+| `scope` | No | - | Client-specific allowed scope string. |
+| `subject_type` | No | `public` | `public` or caller-managed `pairwise`. Automatically registered federation clients retain their federation metadata value. |
+| `client_name` | No | - | Human-readable client name. |
+| `response_policy.sector_identifier_uri` | No | - | Registered sector document used to establish a pairwise-subject sector. |
+| `response_policy.request_object_signing_alg` | No | - | Required JWS algorithm for signed authorization request objects. |
+| `response_policy.token_endpoint_auth_signing_alg` | No | - | Required `private_key_jwt` JWS algorithm; also requires a `kid`. |
+| `response_policy.id_token_encrypted_response_alg` | No | - | ID-token JWE key-management algorithm. |
+| `response_policy.id_token_encrypted_response_enc` | No | `A128CBC-HS256` when `alg` is set | ID-token JWE content-encryption algorithm. |
+| `response_policy.userinfo_encrypted_response_alg` | No | - | Signed UserInfo JWE key-management algorithm. |
+| `response_policy.userinfo_encrypted_response_enc` | No | `A128CBC-HS256` when `alg` is set | Signed UserInfo JWE content-encryption algorithm. |
+
+### Frontend options
+
+#### `oidc` frontend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `signing_key_path` / `signing_jwk` / `signing_jwk_path` | Yes, one | - | ID-token signing key; see [shared option shapes](#shared-option-shapes). |
+| `signing_algorithm` | No | inferred | ID-token signing algorithm. |
+| `signing_key_id` | No | key's `kid` | Published signing-key ID. |
+| `clients` | No | `[]` | Inline static [client registrations](#shared-option-shapes). |
+| `clients_file` | No | - | JSON file containing additional client registrations; merged after `clients`. |
+| `code_ttl` | No | `600` | Authorization-code lifetime in seconds. |
+| `access_token_ttl` | No | `3600` | Access-token lifetime in seconds. |
+| `id_token_ttl` | No | `3600` | ID-token lifetime in seconds. |
+| `refresh_token_ttl` | No | `2592000` | Refresh-token lifetime in seconds; rotation creates a new lifetime window. |
+| `client_assertion_max_age` | No | `300` | Maximum age in seconds, measured from `iat`, for `private_key_jwt` assertions. |
+| `extra_metadata` | No | `{}` | Additional fields merged into the discovery document. |
+| `backend` | No | - | Backend instance pinned to every flow from this frontend. |
+| `dpop.enabled` | No | `false` | Enable DPoP at the token and UserInfo endpoints. |
+| `dpop.proof_max_age_secs` | No | `300` | Positive proof age and replay-window limit. |
+| `dpop.require_nonce` | No | `false` | Require a valid server-issued DPoP nonce. |
+| `dpop.nonce_lifetime_secs` | No | `300` | Positive nonce lifetime in seconds. |
+
+#### `oidc_federation` frontend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `entity_id` | No | `<base_url>/<name>` | Federation entity ID and OIDC issuer. |
+| `signing_key_path` / `signing_jwk` / `signing_jwk_path` | Yes, one | - | ID-token signing key. |
+| `signing_algorithm` | No | inferred | ID-token signing algorithm. |
+| `signing_key_id` | No | key's `kid` | ID-token signing-key ID. |
+| `clients` | No | `[]` | Inline static [client registrations](#shared-option-shapes), alongside automatically registered RPs. |
+| `clients_file` | No | - | JSON file containing additional static clients. |
+| `code_ttl` | No | `600` | Authorization-code lifetime in seconds. |
+| `access_token_ttl` | No | `3600` | Access-token lifetime in seconds. |
+| `id_token_ttl` | No | `3600`; `300` with Sweden Connect | ID-token lifetime in seconds. Sweden Connect rejects values above 300. |
+| `refresh_token_ttl` | No | `2592000` | Refresh-token lifetime in seconds. |
+| `client_assertion_max_age` | No | `300` | Maximum accepted age of `private_key_jwt` client assertions. |
+| `backend` | No; required by Sweden Connect | - | Backend instance pinned to every flow. |
+| `profile` | No | - | Set to `sweden_connect` to enable the [SverigeID profile](sverigeid.md). |
+| `redis_url` | No | in-memory | Shared client and replay-store Redis URL. |
+| `approval_clients` | No | `[]` | Sweden Connect client IDs allowed to request the approval scope. |
+| `release_claims` | No | profile claim set | Claims the Sweden Connect OP may release and advertise. |
+| `acr_values_supported` | No; required by Sweden Connect | `[]` | Advertised and accepted ACR values. LoA4 is removed by the Sweden Connect profile. |
+| `presentation` | No | `{}` | Sweden Connect presentation metadata. Accepted base names are `contacts`, `logo_uri`, `client_uri`, `client_name`, `display_name`, `organization_name`, `organization_identifier`, `policy_uri`, `tos_uri`, `op_policy_uri`, and `op_tos_uri`; localized `#...` variants are accepted except for `organization_identifier`. |
+| `subject_secret` | No; required by Sweden Connect | - | Stable secret of at least 32 bytes used for Sweden Connect subject derivation. |
+| `rotation.signing_public_jwks` | No | `[]` | Additional public signing JWKs published during rollover. |
+| `rotation.decryption_jwk_paths` | No | `[]` | Active private request-object decryption JWK files. |
+| `rotation.retired_decryption_jwk_paths` | No | `[]` | Retired private decryption JWK files accepted but no longer published. |
+| `federation` | Yes | - | Federation entity-signing and trust configuration, detailed below. |
+
+| Federation key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `federation.signing_key_path` / `signing_jwk` / `signing_jwk_path` | Yes, one | - | Key that signs the entity configuration. |
+| `federation.signing_algorithm` | No | inferred | Entity-configuration signing algorithm. |
+| `federation.signing_key_id` | No | key's `kid` | Entity-configuration signing-key ID. |
+| `federation.authority_hints` | No | `[]` | Superior entities advertised in the entity configuration. |
+| `federation.trust_anchor` | No | `[]` | Pinned trust-anchor entries used to resolve RPs. |
+| `federation.entity_configuration_lifetime` | No | `86400` | Entity-configuration lifetime in seconds. |
+| `federation.rp_cache_ttl` | No | `3600` | Maximum cache lifetime for automatically registered RP metadata. |
+| `federation.request_object_max_age` | No | `300` | Maximum signed request-object age in seconds; `iat` and `exp` are required. |
+| `federation.organization_name` | No | - | Organization name published in OP metadata. |
+| `federation.organization_uri` | No | - | Organization URI published in OP metadata. |
+| `federation.trust_marks` | No | `[]` | Trust-mark objects published in the entity configuration. |
+| `federation.trust_anchor[].entity_id` | Yes | - | Trust-anchor entity ID. |
+| `federation.trust_anchor[].keys` | Yes | - | Pinned public JWK objects for that anchor. |
+
+#### `saml2` frontend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `idp_entity_id` | No | `<base_url>/<name>` | SAML IdP entity ID. |
+| `idp_key_path` | Yes | - | PEM private key used to sign assertions and responses. |
+| `idp_cert_path` | Yes | - | PEM certificate published in IdP metadata. |
+| `assertion_lifetime_seconds` | No | `300` | Assertion validity lifetime in seconds. |
+| `sign_assertions` | No | `true` | Sign SAML assertions. At least one signing flag must be true. |
+| `sign_responses` | No | `false` | Also sign the Response envelope. At least one signing flag must be true. |
+| `name_id_format` | No | persistent NameID URI | Single supported NameID format; mutually exclusive with `name_id_formats`. |
+| `name_id_formats` | No | persistent NameID URI only | Supported NameID formats in preference order; mutually exclusive with `name_id_format`. |
+| `authn_context_class_ref` | No | - | Default AuthnContextClassRef when the processed response supplies none. |
+| `attribute_name_format` | No | `basic` | `basic` for plain names or `uri` for OID names and FriendlyName values from the attribute map. |
+| `metadata` | Conditional | - | Registered SP metadata sources. Required unless insecure `allow_unknown_sps` is true. |
+| `metadata.local` | No | `[]` | Local `EntityDescriptor` or `EntitiesDescriptor` files. |
+| `metadata.mdq` | No | - | MDQ source for SP lookup; see [MDQ options](#mdq-options). The role is forced to `sp`. |
+| `want_authn_requests_signed` | No | `false` | Require every AuthnRequest to verify against registered SP keys. |
+| `allow_unknown_sps` | No | `false` | Insecure testing mode that accepts unregistered SPs and request-supplied ACS URLs. |
+| `policy.<sp-or-default>.attribute_restrictions` | No | release all | Internal attributes released to a specific SP or the `default` entry. A specific entry replaces the default. |
+| `organization` | No | - | Organization published in IdP metadata; see [SAML metadata options](#saml-metadata-options). |
+| `contact_person` | No | `[]` | Contact entries published in IdP metadata. |
+| `backend` | No | - | Backend instance pinned to every flow from this frontend. |
+
+### Backend options
+
+#### `oidc` backend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `issuer` | Conditional | - | Expected upstream issuer and discovery base. Required for discovery and whenever explicit endpoints are configured. |
+| `authorization_endpoint` | Conditional | discovered | Explicit authorization endpoint. Set it together with `token_endpoint`, or omit both for issuer discovery. |
+| `token_endpoint` | Conditional | discovered | Explicit token endpoint. Set it together with `authorization_endpoint`, or omit both for issuer discovery. |
+| `userinfo_endpoint` | No | discovered | Explicit UserInfo endpoint; omit it when the provider has none. |
+| `jwks_uri` | No | discovered | Explicit upstream JWKS URI. |
+| `client_id` | Yes | - | Registered upstream OIDC client ID. |
+| `client_secret` | Conditional | - | Secret for a `client_secret_*` authentication method. |
+| `token_endpoint_auth_method` | No | `client_secret_basic` when a secret exists, otherwise `none` | `client_secret_basic`, `client_secret_post`, `private_key_jwt`, or `none`. |
+| `scope` | No | `openid profile email` | Space-separated upstream scopes. |
+| `id_token_signed_response_alg` | No | `RS256` | Exact JWS algorithm accepted for upstream ID tokens. |
+| `signing_key_path` / `signing_jwk` / `signing_jwk_path` | Conditional, one | - | Client-assertion key required by `private_key_jwt`. |
+| `signing_algorithm` | No | inferred | Client-assertion signing algorithm. |
+| `signing_key_id` | No | key's `kid` | Client-assertion signing-key ID. |
+
+#### `oidc_federation` backend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `entity_id` | No | `<base_url>/<name>` | RP federation entity ID and upstream OAuth client ID. |
+| `op_entity_id` | Conditional | - | Fixed upstream OP entity ID. Set exactly one of this and enabled `discovery`. Sweden Connect always requires this key. |
+| `discovery.enable` | Conditional | `false` | Delegate OP selection to an external discovery service instead of fixing `op_entity_id`. |
+| `discovery.service` | Conditional | - | External discovery-service URL; required when discovery is enabled. |
+| `scope` | No | `openid profile email`; `openid` with Sweden Connect | Space-separated upstream scopes. |
+| `id_token_signed_response_alg` | No | `RS256` | Exact algorithm accepted for upstream ID tokens and published in RP metadata. |
+| `signing_key_path` / `signing_jwk` / `signing_jwk_path` | No, one if set | federation signing key | Dedicated `private_key_jwt` and request-object signing key. |
+| `signing_algorithm` | No | inferred | Client-authentication signing algorithm. |
+| `signing_key_id` | No | key's `kid` | Client-authentication signing-key ID. |
+| `federation` | Yes | - | Federation entity-signing and trust configuration, detailed below. |
+| `profile` | No | - | Set to `sweden_connect` to enable the [SverigeID profile](sverigeid.md). |
+| `redis_url` | No | in-memory | Shared Sweden Connect transaction-store Redis URL. |
+| `environment` | Conditional | - | Sweden Connect environment: `local`, `sandbox`, `qa`, or `production`. |
+| `required_trust_marks` | No | `[]` | Additional trust-mark types the resolved upstream OP must carry. |
+| `presentation` | No | `{}` | Sweden Connect RP presentation metadata; accepted names are listed in the federation frontend table. |
+| `subject_type` | No; Sweden Connect only | `public` with Sweden Connect, otherwise `pairwise` | Registered upstream subject type: `public` or `pairwise`. |
+| `id_token_signing_alg_values_supported` | No; Sweden Connect only | `[id_token_signed_response_alg]` | Algorithms published and accepted for upstream ID tokens; must contain `id_token_signed_response_alg`. |
+| `id_token_encryption.alg` | No; Sweden Connect only | - | Registered ID-token JWE key-management algorithm; requires a matching active decryption key. |
+| `id_token_encryption.enc` | Required with its `alg` | - | Registered ID-token JWE content-encryption algorithm. |
+| `userinfo_encryption.alg` | No; Sweden Connect only | - | Registered UserInfo JWE key-management algorithm; requires a matching active decryption key. |
+| `userinfo_encryption.enc` | Required with its `alg` | - | Registered UserInfo JWE content-encryption algorithm. |
+| `rotation.signing_public_jwks` | No | `[]` | Additional public signing JWKs published during rollover. |
+| `rotation.decryption_jwk_paths` | No | `[]` | Active private response-decryption JWK files. |
+| `rotation.retired_decryption_jwk_paths` | No | `[]` | Retired private response-decryption JWK files accepted but no longer published. |
+
+| Federation key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `federation.signing_key_path` / `signing_jwk` / `signing_jwk_path` | Yes, one | - | Key that signs the RP entity configuration. |
+| `federation.signing_algorithm` | No | inferred | Entity-configuration signing algorithm. |
+| `federation.signing_key_id` | No | key's `kid` | Entity-configuration signing-key ID. |
+| `federation.authority_hints` | No | `[]` | Superior entities advertised in the entity configuration. |
+| `federation.trust_anchor` | Yes, at least one | - | Pinned anchors used to resolve the upstream OP. |
+| `federation.entity_configuration_lifetime` | No | `86400` | Entity-configuration lifetime in seconds. |
+| `federation.op_cache_ttl` | No | `3600` | Maximum cache lifetime for resolved OP metadata. |
+| `federation.organization_name` | No | - | Organization name published in RP metadata. |
+| `federation.organization_uri` | No | - | Organization URI published in RP metadata. |
+| `federation.trust_marks` | No | `[]` | Trust-mark objects published at the entity-configuration root. |
+| `federation.trust_anchor[].entity_id` | Yes | - | Trust-anchor entity ID. |
+| `federation.trust_anchor[].keys` | Yes | - | Pinned public JWK objects for that anchor. |
+
+#### `saml2` backend
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `sp_entity_id` | No | `<base_url>/<name>` | SAML SP entity ID. |
+| `sp_key_path` | Yes | - | PEM private key used to sign AuthnRequests. |
+| `sp_cert_path` | No | - | PEM certificate published in SP metadata. |
+| `idp_entity_id` | Conditional | - | Expected static IdP issuer, or the default/fallback IdP in MDQ mode. Static mode requires it; MDQ mode requires this or `disco_srv`. |
+| `idp_sso_url` | Static mode | - | Static upstream IdP SSO endpoint. Omit in MDQ mode. |
+| `idp_cert_path` | Static mode | - | Static upstream IdP signing certificate. Omit in MDQ mode. |
+| `disco_srv` | No; MDQ only | - | SAML IdP discovery-service URL used when a flow has no selected IdP. |
+| `idp_scopes` | No; static only | `[]` | Trusted Shibboleth scopes published to response micro-services. |
+| `idp_assurance_certifications` | No; static only | `[]` | Trusted assurance certifications for the static IdP. |
+| `idp_entity_categories` | No; static only | `[]` | Trusted entity categories for the static IdP. |
+| `mdq` | No | - | Enable dynamic IdP metadata; see [MDQ options](#mdq-options). |
+| `sign_authn_requests` | No | `false` | Sign outgoing AuthnRequests. |
+| `name_id_format` | No | - | Requested upstream NameID format. |
+| `security` | No | `permissive` | Validation preset: `permissive`, `production`, or `strict`. New production deployments should set this explicitly. |
+| `accepted_time_diff_secs` | No | preset (`600` permissive; `180` production/strict) | Clock-skew tolerance overriding the security preset. |
+| `passthrough_unmapped_attributes` | No | `false` | Keep unknown inbound attributes under a normalized internal name. Frontends still release only mapped names. |
+| `scope_subject_id_by_issuer` | No; MDQ only | `false` | Scope every composed or raw upstream subject by its verified issuer. This changes downstream identifiers. |
+| `allow_unsolicited` | No | `false` | Accept IdP-initiated Responses without `InResponseTo` only within an existing proxy flow. |
+| `encryption_keypairs` | No | `[]` | Private-key entries used to decrypt encrypted assertions and NameIDs. |
+| `encryption_keypairs[].key_path` | Yes per entry | - | PEM private decryption key. |
+| `encryption_keypairs[].cert_path` | No | - | Matching certificate published for encryption; omit for a retired decrypt-only key. |
+| `organization` | No | - | Organization published in SP metadata; see [SAML metadata options](#saml-metadata-options). |
+| `contact_person` | No | `[]` | Contact entries published in SP metadata. |
+
+#### MDQ options
+
+These keys are used by the SAML backend's `mdq` table and by the SAML
+frontend's `metadata.mdq` table. The frontend forces the required role to `sp`.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `url` | Yes | - | MDQ server base URL. |
+| `signing_cert_path` | Conditional | - | PEM certificate used to verify signed entity metadata. Required unless insecure `allow_unverified` is true. |
+| `transform` | No | `url_encoded` | Entity-ID path transform: `url_encoded` or `sha1`. |
+| `require_role` | No | `idp` | Required metadata role: `idp`, `sp`, or `any`. |
+| `fallback_ttl_secs` | No | metadata-driven | Cache TTL when metadata omits both `validUntil` and `cacheDuration`. |
+| `allow_unverified` | No | `false` | Accept unverified metadata. Testing only; prohibited by the step-up service. |
+
+#### SAML metadata options
+
+The SAML frontend and backend share these optional publication tables.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `organization.name` | Yes when table exists | - | Organization name. |
+| `organization.display_name` | Yes when table exists | - | Human-readable organization display name. |
+| `organization.url` | Yes when table exists | - | Organization URL. |
+| `organization.lang` | No | `en` | `xml:lang` for organization strings. |
+| `contact_person[].contact_type` | Yes per entry | - | `technical`, `support`, `administrative`, `billing`, or `other`. |
+| `contact_person[].email_address` | No | - | Contact email address. |
+| `contact_person[].given_name` | No | - | Contact given name. |
+| `contact_person[].sur_name` | No | - | Contact surname. |
+| `contact_person[].company` | No | - | Contact company. |
 
 ### Backend selection
 
@@ -487,6 +786,15 @@ openid = ["sub"]
 saml   = { names = ["subject-id"], oid = "urn:oasis:names:tc:SAML:attribute:subject-id", friendly_name = "subject-id" }
 ```
 
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `user_id_from_attrs` | No | `[]` | Ordered internal attributes whose values are composed into a subject ID when a backend does not provide one. |
+| `user_id_to_attr` | No | - | Internal attribute that also receives the selected subject ID. |
+| `attributes.<internal>.<profile>` | No | - | Profile mapping in plain-list form or the detailed form below. Profiles normally include `openid` and `saml`. |
+| `attributes.<internal>.<profile>.names` | No | `[]` | Priority-ordered external names; the first name is canonical for outbound mapping. |
+| `attributes.<internal>.<profile>.oid` | No | - | Attribute OID URN used and matched by SAML URI-name mode. |
+| `attributes.<internal>.<profile>.friendly_name` | No | - | SAML FriendlyName, also accepted during inbound mapping. |
+
 - Each `[attributes.<internal>]` table lists the external names per profile. On
   the way **in** from a protocol, any matching external name is collected under
   `<internal>`; on the way **out**, the internal value is emitted under the
@@ -498,6 +806,8 @@ saml   = { names = ["subject-id"], oid = "urn:oasis:names:tc:SAML:attribute:subj
   SWAMID SPs expect).
 - `user_id_from_attrs` lists the internal attributes used to compose the
   subject identifier when a backend does not supply one directly.
+- `user_id_to_attr`, when set, also copies the selected subject identifier into
+  that internal attribute.
 
 `authenticating_authority` is a reserved release-control mapping for both the
 `oidc` and `oidc_federation` frontends, not an ordinary attribute. Its OpenID
