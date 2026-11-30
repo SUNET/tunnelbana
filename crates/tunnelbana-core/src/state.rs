@@ -124,6 +124,24 @@ impl State {
         self.data.get(namespace)?.as_object()?.get(key)
     }
 
+    /// Remove and return an arbitrary value within a namespace.
+    ///
+    /// The namespace itself is removed when this was its last value. This is
+    /// useful for consume-once flow state because the next sealed cookie no
+    /// longer carries either the value or an empty container.
+    pub fn take_value(&mut self, namespace: &str, key: &str) -> Option<Value> {
+        let value = self.data.get_mut(namespace)?.as_object_mut()?.remove(key);
+        if self
+            .data
+            .get(namespace)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty)
+        {
+            self.data.remove(namespace);
+        }
+        value
+    }
+
     /// Discard protocol data when replacing a flow cookie with a transaction handle.
     /// The handle inherits the absolute expiry of the original flow.
     pub fn clear_payload(&mut self) {

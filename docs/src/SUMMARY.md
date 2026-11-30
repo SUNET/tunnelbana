@@ -14,6 +14,7 @@
 - [Legacy identifier compatibility](legacy-identifiers.md)
 - [Security: the state cookie](security-state-cookie.md)
 - [Writing a plugin](writing-a-plugin.md)
+- [Reusable applications and the local OIDC example](custom-applications.md)
 
 # Tutorials
 

@@ -8,7 +8,7 @@ tunnelbana is a workspace of five crates, using external protocol libraries:
 | `tunnelbana-oidc`    | A thin compatibility **shim** that re-exports `grindvakt`'s OAuth2 / OIDC / OpenID Federation surface under the old `tunnelbana_oidc::*` paths. New code should depend on `grindvakt` directly. |
 | `tunnelbana-plugins` | The concrete frontends, backends and micro-services, plus `register_all`. |
 | `tunnelbana-python` | The isolated PyO3 boundary for trusted synchronous Python micro-services, strict conversion and execution controls. |
-| `tunnelbana`         | The actix-web binary: config load, plugin instantiation, a `reqwest` HTTP client, request/response glue. |
+| `tunnelbana`         | Reusable actix-web library plus the thin standard binary: `ServerBuilder`, TLS, config load, built-in and Python registration, a `reqwest` client, and request/response glue. |
 
 The OAuth2 / OIDC / OpenID Federation protocol layer (and the generic `error`,
 `http`, `keys`, `mac`, `util` primitives) lives **outside** this workspace in the
@@ -87,6 +87,18 @@ is rebound to the current requester and enters the entire response pipeline,
 skipping the upstream round trip. The built-in SAML backend supports this
 path with issuer/metadata checks; OIDC/federation backends decline it. See
 [saved-login reuse](python-microservices.md#reusing-a-saved-login).
+
+When no backend is selected, the proxy instead calls
+`MicroService::authenticate_locally` in configuration order. An immediate
+identity enters the complete response pipeline at index zero. An interactive
+response records the service name, requester, and a random single-use marker in
+encrypted flow state. Only that service may return
+`CompleteAuthentication`; the process-local replay cache consumes the marker
+before the response pipeline runs. Passive requests never receive interactive
+HTML: the frontend renders its ordinary interaction-required protocol error.
+An unhandled backendless request fails closed. This protocol-neutral contract
+is intended for embedded applications; the shipped example is deliberately
+unsafe and development-only.
 
 ## Plugin kinds
 

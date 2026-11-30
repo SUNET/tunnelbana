@@ -99,6 +99,22 @@ pub enum MicroServiceAction {
     /// response. The proxy runs response micro-services *after* the resuming
     /// service and then renders through the originating frontend.
     ResumeResponse { response: InternalData },
+    /// Complete a backendless interactive authentication previously started
+    /// by this same micro-service. The proxy validates and consumes the
+    /// encrypted continuation marker before accepting the response, restores
+    /// the original requester, and starts the response pipeline at index zero.
+    CompleteAuthentication { response: InternalData },
+}
+
+/// Result of a backendless authentication attempt by a micro-service.
+pub enum LocalAuthenticationAction {
+    /// This service did not handle the request; try the next service.
+    Continue,
+    /// Authentication completed without browser interaction.
+    Authenticated(InternalData),
+    /// Suspend the flow and return an interactive response. The proxy rejects
+    /// this action when the request prohibits interaction.
+    Respond(Response),
 }
 
 /// What a response-path micro-service produced.
@@ -186,6 +202,21 @@ pub trait MicroService: Send + Sync {
         _request: &InternalData,
     ) -> Result<Option<InternalData>> {
         Ok(None)
+    }
+
+    /// Authenticate a request when the proxy has no selected backend.
+    ///
+    /// Hooks run after every request transformation and in configured
+    /// micro-service order. An authenticated identity enters the complete
+    /// response pipeline. An interactive response may be completed only by an
+    /// endpoint of this same service. The default declines to handle the
+    /// request.
+    async fn authenticate_locally(
+        &self,
+        _ctx: &mut Context,
+        _request: &InternalData,
+    ) -> Result<LocalAuthenticationAction> {
+        Ok(LocalAuthenticationAction::Continue)
     }
 
     /// Transform the response-path internal data (backend → frontend).
