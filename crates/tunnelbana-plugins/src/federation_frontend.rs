@@ -17,7 +17,9 @@ use tunnelbana_core::context::Context;
 use tunnelbana_core::error::{Error, Result};
 use tunnelbana_core::http::{HttpClient, Response};
 use tunnelbana_core::internal::InternalData;
-use tunnelbana_core::plugin::{BuildContext, Frontend, FrontendAction, Route};
+use tunnelbana_core::plugin::{
+    BuildContext, Frontend, FrontendAction, FrontendAuthnOutcome, Route,
+};
 use tunnelbana_oidc::client::{Client, ClientStore, InMemoryClientStore, AUTH_PRIVATE_KEY_JWT};
 use tunnelbana_oidc::federation::{self, TrustAnchors};
 use tunnelbana_oidc::metadata::ProviderMetadata;
@@ -881,6 +883,90 @@ impl FederationFrontend {
             Err(e) => e.to_response(),
         }
     }
+
+    async fn render_authn_response(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<FrontendAuthnOutcome> {
+        let req = self
+            .load_authz_request(ctx)
+            .ok_or_else(|| Error::State("no in-flight authorization request".into()))?;
+        let mut external = self.mapper.from_internal("openid", &response.attributes);
+        let acr = response.auth_info.auth_class_ref.clone();
+        let auth_time =
+            crate::authentication_time::unix_seconds(response.auth_info.timestamp.as_deref())?;
+        let extra_claims = crate::oidc_common::authenticating_authority_claims(
+            &self.mapper,
+            &mut external,
+            response.auth_info.issuer.as_deref(),
+        );
+        if self.profile && ctx.verified_oidc.is_none() {
+            return Err(Error::Authn(
+                "Sweden Connect issuance requires a verified upstream callback".into(),
+            ));
+        }
+        let resolve = |client: &Client| {
+            let subject = crate::oidc_common::resolve_authorization_subject(
+                ctx,
+                &self.name,
+                client,
+                &response,
+                &self.mapper,
+            )
+            .map_err(|error| error.with_state(req.state.clone()))?;
+            if let Some(verified) = ctx.verified_oidc.as_ref().filter(|_| self.profile) {
+                return crate::sweden_connect::subject(
+                    &self.subject_secret,
+                    &self.issuer,
+                    client,
+                    response.auth_info.issuer.as_deref().unwrap_or_default(),
+                    &verified.subject,
+                );
+            }
+            Ok(subject)
+        };
+        let result = if let Some(verified) = &ctx.verified_oidc {
+            if req.scopes().contains(&crate::sweden_connect::APPROVAL) != verified.approval {
+                return Err(Error::Authn("approval transaction mismatch".into()));
+            }
+            if self.profile
+                && !acr
+                    .as_ref()
+                    .is_some_and(|value| self.acr_values_supported.contains(value))
+            {
+                return Err(Error::UnmetAuthenticationRequirements);
+            }
+            let claims = crate::sweden_connect::release(
+                &req,
+                verified,
+                &external,
+                self.profile.then_some(self.release_claims.as_slice()),
+            );
+            self.provider
+                .authorization_redirect_with_authorized_claims(
+                    &req, resolve, claims, acr, auth_time,
+                )
+                .await
+        } else {
+            self.provider
+                .authorization_redirect_with_claims_subject_resolver_and_auth_time(
+                    &req,
+                    resolve,
+                    &external,
+                    acr,
+                    &extra_claims,
+                    auth_time,
+                )
+                .await
+        };
+        match result {
+            Ok(response) => Ok(FrontendAuthnOutcome::Completed(response)),
+            Err(error) => Ok(FrontendAuthnOutcome::Rejected(
+                crate::oidc_common::authorization_error_response(&self.provider, &req, error).await,
+            )),
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -954,86 +1040,18 @@ impl Frontend for FederationFrontend {
         ctx: &mut Context,
         response: InternalData,
     ) -> Result<Response> {
-        let req = self
-            .load_authz_request(ctx)
-            .ok_or_else(|| Error::State("no in-flight authorization request".into()))?;
-        let mut external = self.mapper.from_internal("openid", &response.attributes);
-        let acr = response.auth_info.auth_class_ref.clone();
-        let auth_time =
-            crate::authentication_time::unix_seconds(response.auth_info.timestamp.as_deref())?;
-        let extra_claims = crate::oidc_common::authenticating_authority_claims(
-            &self.mapper,
-            &mut external,
-            response.auth_info.issuer.as_deref(),
-        );
-        if self.profile && ctx.verified_oidc.is_none() {
-            return Err(Error::Authn(
-                "Sweden Connect issuance requires a verified upstream callback".into(),
-            ));
-        }
-        let resolve = |client: &Client| {
-            let subject = crate::oidc_common::resolve_authorization_subject(
-                ctx,
-                &self.name,
-                client,
-                &response,
-                &self.mapper,
-            )
-            .map_err(|error| error.with_state(req.state.clone()))?;
-            if let Some(verified) = ctx.verified_oidc.as_ref().filter(|_| self.profile) {
-                return crate::sweden_connect::subject(
-                    &self.subject_secret,
-                    &self.issuer,
-                    client,
-                    response.auth_info.issuer.as_deref().unwrap_or_default(),
-                    &verified.subject,
-                );
-            }
-            Ok(subject)
-        };
-        let result = if let Some(verified) = &ctx.verified_oidc {
-            if req.scopes().contains(&crate::sweden_connect::APPROVAL) != verified.approval {
-                return Err(Error::Authn("approval transaction mismatch".into()));
-            }
-            if self.profile
-                && !acr
-                    .as_ref()
-                    .is_some_and(|v| self.acr_values_supported.contains(v))
-            {
-                return Err(Error::UnmetAuthenticationRequirements);
-            }
-            let claims = crate::sweden_connect::release(
-                &req,
-                verified,
-                &external,
-                self.profile.then_some(self.release_claims.as_slice()),
-            );
-            self.provider
-                .authorization_redirect_with_authorized_claims(
-                    &req, resolve, claims, acr, auth_time,
-                )
-                .await
-        } else {
-            self.provider
-                .authorization_redirect_with_claims_subject_resolver_and_auth_time(
-                    &req,
-                    resolve,
-                    &external,
-                    acr,
-                    &extra_claims,
-                    auth_time,
-                )
-                .await
-        };
-        match result {
-            Ok(r) => Ok(r),
-            Err(error) => {
-                Ok(
-                    crate::oidc_common::authorization_error_response(&self.provider, &req, error)
-                        .await,
-                )
-            }
-        }
+        Ok(self
+            .render_authn_response(ctx, response)
+            .await?
+            .into_response())
+    }
+
+    async fn handle_authn_response_outcome(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<FrontendAuthnOutcome> {
+        self.render_authn_response(ctx, response).await
     }
 
     async fn handle_backend_error(&self, ctx: &mut Context, error: &Error) -> Result<Response> {

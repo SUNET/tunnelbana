@@ -77,6 +77,28 @@ pub enum FrontendAction {
     },
 }
 
+/// Whether rendering an authenticated identity completed or rejected the
+/// downstream protocol transaction.
+///
+/// Frontends that convert protocol issuance failures into an ordinary HTTP
+/// response must report [`Self::Rejected`]. The proxy uses this distinction
+/// before publishing deferred application-session state.
+pub enum FrontendAuthnOutcome {
+    /// The frontend successfully completed the authentication transaction.
+    Completed(Response),
+    /// The frontend rendered a protocol-safe rejection response.
+    Rejected(Response),
+}
+
+impl FrontendAuthnOutcome {
+    /// Return the rendered HTTP response regardless of the classified outcome.
+    pub fn into_response(self) -> Response {
+        match self {
+            Self::Completed(response) | Self::Rejected(response) => response,
+        }
+    }
+}
+
 /// What a backend endpoint produced.
 pub enum BackendAction {
     /// A complete HTTP response (e.g. SP metadata).
@@ -178,6 +200,23 @@ pub trait Frontend: Send + Sync {
         ctx: &mut Context,
         response: InternalData,
     ) -> Result<Response>;
+
+    /// Render an authentication response while classifying its protocol
+    /// outcome for a deferred application-session commit.
+    ///
+    /// The default preserves the established contract where `Ok` means that
+    /// the frontend completed the transaction. Frontends that catch issuance
+    /// errors and render them as protocol responses must override this method
+    /// and return [`FrontendAuthnOutcome::Rejected`] for those responses.
+    async fn handle_authn_response_outcome(
+        &self,
+        ctx: &mut Context,
+        response: InternalData,
+    ) -> Result<FrontendAuthnOutcome> {
+        self.handle_authn_response(ctx, response)
+            .await
+            .map(FrontendAuthnOutcome::Completed)
+    }
 
     /// Render an error back to the downstream RP/SP.
     async fn handle_backend_error(

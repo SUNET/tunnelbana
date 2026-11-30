@@ -7,7 +7,9 @@ use tunnelbana_core::context::Context;
 use tunnelbana_core::error::Error;
 use tunnelbana_core::http::{HttpRequestData, Response};
 use tunnelbana_core::internal::InternalData;
-use tunnelbana_core::plugin::{BuildContext, Frontend, FrontendAction, NullHttpClient};
+use tunnelbana_core::plugin::{
+    BuildContext, Frontend, FrontendAction, FrontendAuthnOutcome, NullHttpClient,
+};
 use tunnelbana_core::state::{State, StateSealer};
 
 const ISSUER: &str = "https://proxy.example.com/OP";
@@ -382,9 +384,11 @@ async fn invalidated_registrations_receive_local_errors() {
                     // Model an operator changing the registration during login.
                     // Neither error path may navigate to its former redirect.
                     let completion = current
-                        .handle_authn_response(&mut ctx, identity(true))
+                        .handle_authn_response_outcome(&mut ctx, identity(true))
                         .await
                         .unwrap();
+                    assert!(matches!(&completion, FrontendAuthnOutcome::Rejected(_)));
+                    let completion = completion.into_response();
                     let failure = current
                         .handle_backend_error(&mut ctx, &Error::Authn("denied".into()))
                         .await
