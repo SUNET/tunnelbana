@@ -573,9 +573,12 @@ allowed scopes and reject disallowed requests. Key consent grants by issuer,
 client ID, registration fingerprint and authenticated account, recording the
 approved scopes. Call `ctx.require_consent_interaction()?` before showing a
 consent page. A response-pipeline suspension is also automatically rejected
-with `consent_required` for `prompt=none`. Store the pending authenticated
-response in the service's own state namespace, then return `ResumeResponse`
-from the consent callback. The typed snapshot survives encrypted-state
+with `consent_required` for `prompt=none`, including responses carrying verified
+upstream OIDC claims. Active responses carrying those verified claims remain
+ineligible for suspension and return `access_denied` if a service attempts it.
+For flows that permit suspension, store the pending authenticated response in
+the service's own state namespace, then return `ResumeResponse` from the consent
+callback. The typed snapshot survives encrypted-state
 round trips and is available in both pipeline directions and the callback.
 The frontend revalidates the current registration before issuance. Old flow
 cookies created before this API have no snapshot; restart those flows.

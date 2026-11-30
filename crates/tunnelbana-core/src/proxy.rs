@@ -750,13 +750,15 @@ impl Proxy {
         for ms in self.microservices.iter().skip(start_index) {
             match ms.process_response_action(ctx, response).await? {
                 MicroServiceResponseAction::Continue(next) => response = next,
-                MicroServiceResponseAction::Respond(_) if protected.is_some() => {
-                    return Err(Error::Authn(
-                        "verified OIDC response cannot be suspended".into(),
-                    ));
-                }
                 MicroServiceResponseAction::Respond(http) => {
+                    // Passive consent failures take precedence over the guard
+                    // that prohibits suspending verified upstream responses.
                     ctx.require_consent_interaction()?;
+                    if protected.is_some() {
+                        return Err(Error::Authn(
+                            "verified OIDC response cannot be suspended".into(),
+                        ));
+                    }
                     return Ok(ResponsePipelineAction::Respond(http));
                 }
             }

@@ -692,6 +692,36 @@ fn urlenc(s: &str) -> String {
 #[tokio::test]
 async fn typed_context_survives_consent_callback_and_passive_consent_never_renders() {
     use tunnelbana_core::plugin::{MicroServiceAction, MicroServiceResponseAction};
+    // Model the verified upstream result installed by an OIDC backend before
+    // response services run, without coupling this test to upstream HTTP.
+    struct ConsentBackend {
+        inner: MockBackend,
+        verified: bool,
+    }
+    #[async_trait]
+    impl Backend for ConsentBackend {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn register_endpoints(&self) -> Vec<Route> {
+            self.inner.register_endpoints()
+        }
+        async fn start_auth(&self, ctx: &mut Context, request: InternalData) -> Result<Response> {
+            self.inner.start_auth(ctx, request).await
+        }
+        async fn handle_endpoint(&self, ctx: &mut Context, route: &str) -> Result<BackendAction> {
+            let action = self.inner.handle_endpoint(ctx, route).await?;
+            if self.verified {
+                ctx.verified_oidc = Some(tunnelbana_core::context::VerifiedOidc {
+                    id_token: serde_json::json!({}),
+                    userinfo: serde_json::json!({}),
+                    subject: "user-anna".into(),
+                    approval: false,
+                });
+            }
+            Ok(action)
+        }
+    }
     struct Consent(Arc<Mutex<Vec<tunnelbana_core::context::OidcAuthorizationContext>>>);
     #[async_trait]
     impl MicroService for Consent {
@@ -740,12 +770,15 @@ async fn typed_context_survives_consent_callback_and_passive_consent_never_rende
             Ok(MicroServiceAction::ResumeResponse { response })
         }
     }
-    for passive in [false, true] {
+    for (passive, verified) in [(false, false), (true, false), (false, true), (true, true)] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let proxy = Proxy::new(
             vec![build_frontend(attribute_mapper())],
-            vec![Box::new(MockBackend {
-                name: "Login".into(),
+            vec![Box::new(ConsentBackend {
+                inner: MockBackend {
+                    name: "Login".into(),
+                },
+                verified,
             })],
             vec![Box::new(Consent(seen.clone()))],
             StateSealer::new("test-secret", "TB_STATE"),
@@ -756,12 +789,22 @@ async fn typed_context_survives_consent_callback_and_passive_consent_never_rende
         let response = proxy
             .run(req("Login/callback", "GET", Some(&set_cookie(&start))))
             .await;
-        if passive {
+        if passive || verified {
+            assert_eq!(response.status, 302);
+            let redirect = location(&response);
             assert_eq!(
-                query_param(&location(&response), "error").as_deref(),
-                Some("consent_required")
+                query_param(&redirect, "error").as_deref(),
+                Some(if passive {
+                    "consent_required"
+                } else {
+                    "access_denied"
+                }),
+                "passive={passive}, verified={verified}",
             );
+            assert_eq!(query_param(&redirect, "state").as_deref(), Some("state"));
+            assert!(query_param(&redirect, "code").is_none());
             assert_ne!(response.body, b"Consent form");
+            assert_eq!(seen.lock().unwrap().len(), 2);
         } else {
             assert_eq!(response.body, b"Consent form");
             let done = proxy
