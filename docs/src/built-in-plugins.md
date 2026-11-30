@@ -1,8 +1,9 @@
 # Built-in plugin reference
 
-This chapter is the per-plugin **config reference**: one TOML example per
-plugin `type`, with every key explained inline. It is organized by the three
-plugin kinds:
+This chapter keeps one TOML example per plugin `type` together with its security
+notes and runtime behavior. The canonical tables of every frontend and backend
+option are in the [configuration chapter](configuration.md#frontend-options).
+It is organized by the three plugin kinds:
 
 - **[Frontends](#frontends)** speak a protocol *downstream* to relying parties
   and service providers - they are the entry point a user-facing application
@@ -77,7 +78,8 @@ The attribute transforms above have a narrative, worked-example walkthrough in
 A frontend is mounted at `<base_url>/<name>` and serves the protocol endpoints a
 downstream application talks to. List one `[[frontend]]` table per entry point;
 a single instance can run several frontends side by side (for example a SAML
-IdP and an OIDC OP over the same backend).
+IdP and an OIDC OP over the same backend). See the [complete frontend option
+tables](configuration.md#frontend-options) for required keys and defaults.
 
 ### `oidc` frontend - OpenID Provider
 
@@ -404,7 +406,8 @@ A backend is the upstream side: it sends the user to an external IdP or OP,
 receives the response, and hands tunnelbana the resulting `InternalData`. Its
 own callback/ACS endpoints are mounted under `<base_url>/<name>`. With more than
 one backend, [backend selection](configuration.md#backend-selection) decides
-which one a given flow uses.
+which one a given flow uses. See the [complete backend option
+tables](configuration.md#backend-options) for required keys and defaults.
 
 ### `oidc` backend - Relying Party
 
