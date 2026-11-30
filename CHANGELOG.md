@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add optional named signing authorities for generated SAML metadata. Any
+  number of SAML frontends and backends can reference the same publisher key,
+  or deployments can use separate keys for each trust domain. Metadata remains
+  unsigned when no signer is selected, preserving existing configurations.
+  Protocol signing and encryption keys remain per entity. Signer references,
+  files, and key/certificate matches are validated at startup; consumers must
+  receive and pin the publisher certificate out of band. See the
+  [configuration guide](docs/src/configuration.md#saml-metadata-signing-authorities).
+
 ## 0.6.0 [2026-11-27]
 
 ### Added

@@ -55,6 +55,7 @@ index_html           = "index.html"                  # optional, custom landing 
 | `logging` | | built-in defaults | [Logging settings](#logging). |
 | `tls` | | - | [Inbound TLS settings](#inbound-tls-and-certificate-renewal). Omit the table to serve plain HTTP. |
 | `python` | Conditional | - | [Embedded Python settings](#embedded-python). Required when any Python micro-service is configured. |
+| `saml_metadata_signer` | | `[]` | Named [SAML metadata signing authorities](#saml-metadata-signing-authorities) that frontends and backends may share. |
 | `frontend` | | `[]` | Array of [frontend modules](#frontend-options). |
 | `backend` | | `[]` | Array of [backend modules](#backend-options). |
 | `microservice` | | `[]` | Array of micro-service modules, run in file order; see the [micro-service reference](built-in-plugins.md#micro-services). |
@@ -63,6 +64,62 @@ Starting with 0.5.1, the shared outbound HTTP client uses Reqwest 0.13 and
 platform certificate verification. Install trusted CA certificates in the system
 trust store (including inside the container for private CAs). Redirects remain
 disabled, and the configured timeouts and response-size limits still apply.
+
+### SAML metadata signing authorities
+
+Generated SAML IdP and SP metadata is unsigned by default, preserving the
+behavior of configurations from before this option existed. To sign it, define
+one or more named publisher identities at the top level and select one with
+`metadata_signer` in each `saml2` frontend or backend:
+
+```toml
+[[saml_metadata_signer]]
+name = "common"
+key_path = "keys/metadata.key"
+cert_path = "keys/metadata.crt"
+
+[[frontend]]
+type = "saml2"
+name = "SamlIdP"
+  [frontend.config]
+  metadata_signer = "common"
+  # idp_key_path, idp_cert_path, metadata sources, ...
+
+[[backend]]
+type = "saml2"
+name = "SamlSP"
+  [backend.config]
+  metadata_signer = "common"
+  # sp_key_path, upstream IdP configuration, ...
+```
+
+The same named signer may be referenced by any number of frontends and
+backends. This is appropriate when one publishing authority vouches for all of
+their metadata. Deployments that separate those authorities can instead define
+`frontend-metadata` and `backend-metadata` entries and reference the applicable
+one from each module. Sharing is based on the reference, not the SAML role.
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `saml_metadata_signer[].name` | Yes | - | Unique name selected by a SAML module's `metadata_signer`. |
+| `saml_metadata_signer[].key_path` | Yes | - | PEM private key used only to sign generated metadata XML. |
+| `saml_metadata_signer[].cert_path` | Yes | - | Matching PEM certificate included in the XML signature's `ds:KeyInfo`. |
+
+These publisher credentials are separate from `idp_key_path` and `sp_key_path`.
+The latter remain entity protocol keys and their certificates remain in the
+role's `md:KeyDescriptor`. Selecting a metadata signer adds a stable `ID` to
+the root `md:EntityDescriptor` and an enveloped XML signature covering that
+exact element. Duplicate signer names, unknown references, malformed files,
+and mismatched key/certificate pairs fail startup.
+
+The certificate inside `ds:KeyInfo` identifies a candidate verification key;
+it does not establish trust by itself. Distribute and pin each publisher
+certificate out of band. For rotation, distribute the new certificate to every
+consumer first, configure consumers to trust both old and new certificates,
+then switch `key_path` and `cert_path`. Remove the old trust only after cached
+metadata signed with it has expired. A shared signer creates a shared compromise
+domain, so mount its private key only in deployments authorized to publish all
+metadata covered by that name.
 
 ### Inbound TLS and certificate renewal
 
@@ -458,6 +515,7 @@ the same schema:
 | `idp_entity_id` | No | `<base_url>/<name>` | SAML IdP entity ID. |
 | `idp_key_path` | Yes | - | PEM private key used to sign assertions and responses. |
 | `idp_cert_path` | Yes | - | PEM certificate published in IdP metadata. |
+| `metadata_signer` | No | unsigned | Name of a top-level `saml_metadata_signer` used to sign the generated IdP metadata document. |
 | `assertion_lifetime_seconds` | No | `300` | Assertion validity lifetime in seconds. |
 | `sign_assertions` | No | `true` | Sign SAML assertions. At least one signing flag must be true. |
 | `sign_responses` | No | `false` | Also sign the Response envelope. At least one signing flag must be true. |
@@ -546,6 +604,7 @@ the same schema:
 | `sp_entity_id` | No | `<base_url>/<name>` | SAML SP entity ID. |
 | `sp_key_path` | Yes | - | PEM private key used to sign AuthnRequests. |
 | `sp_cert_path` | No | - | PEM certificate published in SP metadata. |
+| `metadata_signer` | No | unsigned | Name of a top-level `saml_metadata_signer` used to sign the generated SP metadata document. |
 | `idp_entity_id` | Conditional | - | Expected static IdP issuer, or the default/fallback IdP in MDQ mode. Static mode requires it; MDQ mode requires this or `disco_srv`. |
 | `idp_sso_url` | Static mode | - | Static upstream IdP SSO endpoint. Omit in MDQ mode. |
 | `idp_cert_path` | Static mode | - | Static upstream IdP signing certificate. Omit in MDQ mode. |

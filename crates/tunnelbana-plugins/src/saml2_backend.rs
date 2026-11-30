@@ -122,6 +122,9 @@ struct Saml2BackendConfig {
     /// `[backend.config.organization]` — published in SP metadata.
     #[serde(default)]
     organization: Option<crate::saml_metadata::OrganizationConfig>,
+    /// Expanded named signer for the generated SP metadata document.
+    #[serde(default)]
+    metadata_signer: Option<crate::saml_metadata::MetadataSignerConfig>,
     /// `[[backend.config.contact_person]]` — published in SP metadata.
     #[serde(default)]
     contact_person: Vec<crate::saml_metadata::ContactPersonConfig>,
@@ -371,6 +374,7 @@ pub struct Saml2Backend {
     replay_cache: InMemoryReplayCache,
     organization: Option<gamlastan::metadata::types::organization::Organization>,
     contact_persons: Vec<gamlastan::metadata::types::contact::ContactPerson>,
+    metadata_signer: Option<crate::saml_metadata::MetadataSigner>,
     /// One decryptor per configured encryption key (bergshamra only uses the
     /// first RSA key of a manager, so rotation = try each in turn).
     decryptors: Vec<SamlDecryptor>,
@@ -533,6 +537,11 @@ impl Saml2Backend {
         let mut signer_km = KeysManager::new();
         signer_km.add_key(sp_signing_key);
         let signer = SamlSigner::new(signer_km);
+        let metadata_signer = cfg
+            .metadata_signer
+            .as_ref()
+            .map(crate::saml_metadata::MetadataSigner::load)
+            .transpose()?;
 
         // IdP metadata source: MDQ (dynamic, per-entity) when an [mdq] section
         // is present, else the static idp_sso_url + idp_cert_path pair.
@@ -666,6 +675,7 @@ impl Saml2Backend {
             replay_cache: InMemoryReplayCache::new(),
             organization: cfg.organization.as_ref().map(|o| o.to_organization()),
             contact_persons: crate::saml_metadata::contact_persons(&cfg.contact_person)?,
+            metadata_signer,
             decryptors,
             encryption_certs_b64,
             mapper: bx.attribute_mapper.clone(),
@@ -772,9 +782,13 @@ impl Saml2Backend {
             attribute_consuming_services: vec![],
         };
 
+        let metadata_id = self
+            .metadata_signer
+            .as_ref()
+            .map(|_| crate::saml_metadata::entity_descriptor_id(&self.sp_entity_id));
         let entity = EntityDescriptor {
             entity_id: self.sp_entity_id.clone(),
-            id: None,
+            id: metadata_id.clone(),
             valid_until: None,
             cache_duration: None,
             has_signature: false,
@@ -791,9 +805,13 @@ impl Saml2Backend {
             additional_metadata_locations: vec![],
         };
 
-        entity
+        let xml = entity
             .to_xml_string()
-            .map_err(|e| Error::Internal(format!("serializing SP metadata: {e}")))
+            .map_err(|e| Error::Internal(format!("serializing SP metadata: {e}")))?;
+        match (&self.metadata_signer, metadata_id) {
+            (Some(signer), Some(id)) => signer.sign_entity_descriptor(&xml, &id),
+            _ => Ok(xml),
+        }
     }
 
     /// Redirect the user to the configured discovery service, which sends them

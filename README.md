@@ -103,7 +103,7 @@ changes.
   configurable clock skew, fail-closed `InResponseTo` handling
   (`allow_unsolicited` opt-in), attribute mapping with optional
   unknown-attribute passthrough, SP metadata (organization/contact,
-  encryption certs, DiscoveryResponse).
+  encryption certs, DiscoveryResponse, optional named publisher signature).
 - **SAML2 IdP** (frontend): parse AuthnRequest (Redirect/POST), validate the
   requester + ACS against **registered SP metadata** (local files and/or MDQ;
   refuses to run open), redirect/POST **AuthnRequest signature verification**,
@@ -111,7 +111,8 @@ changes.
   InvalidNameIDPolicy SAML errors, per-SP **attribute release policy**,
   OID/`uri` attribute name format, build a signed Assertion + Response, POST
   it back to the SP's ACS, IdP metadata (organization/contact, configured
-  NameID formats, entity-id metadata endpoint).
+  NameID formats, entity-id metadata endpoint, optional named publisher
+  signature shared with other SAML frontends and/or backends).
 - **OpenID Federation** frontend: serves its signed entity configuration,
   **auto-registers** unknown RPs by resolving them through a trust anchor's
   `federation_resolve_endpoint`, unpacks request objects (RFC 9101), accepts

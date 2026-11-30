@@ -166,13 +166,13 @@ fn build_proxy(cfg: ProxyConfig, config_path: &str) -> anyhow::Result<Proxy> {
 
     let mut frontends = Vec::new();
     for p in &cfg.frontends {
-        let bx = make_ctx(&p.name, p.config_json());
+        let bx = make_ctx(&p.name, cfg.plugin_config_json(p)?);
         frontends.push(registry.build_frontend(&p.kind, &bx)?);
         tracing::info!(name = %p.name, kind = %p.kind, "loaded frontend");
     }
     let mut backends = Vec::new();
     for p in &cfg.backends {
-        let bx = make_ctx(&p.name, p.config_json());
+        let bx = make_ctx(&p.name, cfg.plugin_config_json(p)?);
         backends.push(registry.build_backend(&p.kind, &bx)?);
         tracing::info!(name = %p.name, kind = %p.kind, "loaded backend");
     }
@@ -552,6 +552,39 @@ mod tests {
                 class = "RoundTrip"
             "#,
         )
+        .unwrap();
+        let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proxy.toml");
+        build_proxy(cfg, config_path.to_str().unwrap()).unwrap();
+    }
+
+    #[actix_web::test]
+    async fn build_proxy_resolves_named_saml_metadata_signer() {
+        let testdata =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tunnelbana-plugins/testdata");
+        let cfg = ProxyConfig::from_str(&format!(
+            r#"
+                base_url = "https://proxy.example"
+                state_encryption_key = "a-32-byte-or-longer-test-secret!!"
+
+                [[saml_metadata_signer]]
+                name = "common"
+                key_path = "{sp_key}"
+                cert_path = "{sp_cert}"
+
+                [[frontend]]
+                type = "saml2"
+                name = "SamlIdP"
+                [frontend.config]
+                idp_key_path = "{idp_key}"
+                idp_cert_path = "{idp_cert}"
+                allow_unknown_sps = true
+                metadata_signer = "common"
+            "#,
+            sp_key = testdata.join("sp-key.pem").display(),
+            sp_cert = testdata.join("sp-cert.pem").display(),
+            idp_key = testdata.join("idp-key.pem").display(),
+            idp_cert = testdata.join("idp-cert.pem").display(),
+        ))
         .unwrap();
         let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("proxy.toml");
         build_proxy(cfg, config_path.to_str().unwrap()).unwrap();

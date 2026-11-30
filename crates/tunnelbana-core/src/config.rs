@@ -124,6 +124,23 @@ pub struct TlsConfig {
     pub key_path: String,
 }
 
+/// A named XML-signature identity for generated SAML metadata.
+///
+/// SAML frontend and backend instances opt in by setting
+/// `metadata_signer = "<name>"` in their plugin configuration. Several
+/// instances, including instances with different SAML roles, may deliberately
+/// reference the same signer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamlMetadataSignerConfig {
+    /// Name referenced by a SAML plugin's `metadata_signer` setting.
+    pub name: String,
+    /// PEM private key used only for XML signatures on generated metadata.
+    pub key_path: String,
+    /// PEM certificate placed in the metadata signature's `ds:KeyInfo`.
+    pub cert_path: String,
+}
+
 /// The top-level proxy configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
@@ -183,6 +200,9 @@ pub struct ProxyConfig {
     /// micro-service is configured.
     #[serde(default)]
     pub python: Option<PythonConfig>,
+    /// Named signing identities available to generated SAML metadata.
+    #[serde(rename = "saml_metadata_signer", default)]
+    pub saml_metadata_signers: Vec<SamlMetadataSignerConfig>,
     #[serde(rename = "frontend", default)]
     pub frontends: Vec<PluginConfig>,
     #[serde(rename = "backend", default)]
@@ -256,6 +276,55 @@ impl ProxyConfig {
             }
         }
         Ok(())
+    }
+
+    /// Return a plugin's JSON configuration with a named SAML metadata signer
+    /// expanded to the key and certificate paths consumed by the SAML plugin.
+    ///
+    /// Keeping the lookup here lets the protocol-neutral plugin constructor
+    /// interface remain unchanged while still making the top-level signer list
+    /// the single authority for shared private-key selection.
+    pub fn plugin_config_json(&self, plugin: &PluginConfig) -> Result<serde_json::Value> {
+        let mut config = plugin.config_json();
+        if plugin.kind != "saml2" {
+            return Ok(config);
+        }
+
+        let Some(reference) = config
+            .get("metadata_signer")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    Error::Config(format!(
+                        "saml2 plugin {} metadata_signer must be a signer name",
+                        plugin.name
+                    ))
+                })
+            })
+            .transpose()?
+        else {
+            return Ok(config);
+        };
+        let signer = self
+            .saml_metadata_signers
+            .iter()
+            .find(|signer| signer.name == reference)
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "saml2 plugin {} references unknown metadata signer {:?}",
+                    plugin.name, reference
+                ))
+            })?;
+        let object = config.as_object_mut().ok_or_else(|| {
+            Error::Config(format!("plugin {} config must be a table", plugin.name))
+        })?;
+        object.insert(
+            "metadata_signer".to_string(),
+            serde_json::json!({
+                "key_path": signer.key_path,
+                "cert_path": signer.cert_path,
+            }),
+        );
+        Ok(config)
     }
 
     fn validate(&self) -> Result<()> {
@@ -339,6 +408,48 @@ impl ProxyConfig {
                 return Err(Error::Config(
                     "python.call_timeout_seconds must be greater than zero".into(),
                 ));
+            }
+        }
+
+        let mut metadata_signer_names = HashSet::new();
+        for signer in &self.saml_metadata_signers {
+            if signer.name.trim().is_empty()
+                || signer.key_path.trim().is_empty()
+                || signer.cert_path.trim().is_empty()
+            {
+                return Err(Error::Config(
+                    "saml_metadata_signer name, key_path, and cert_path must not be empty".into(),
+                ));
+            }
+            if !metadata_signer_names.insert(signer.name.as_str()) {
+                return Err(Error::Config(format!(
+                    "duplicate SAML metadata signer name: {}",
+                    signer.name
+                )));
+            }
+        }
+        for plugin in self.frontends.iter().chain(self.backends.iter()) {
+            if plugin.kind != "saml2" {
+                continue;
+            }
+            let Some(reference) = plugin
+                .config
+                .as_table()
+                .and_then(|config| config.get("metadata_signer"))
+            else {
+                continue;
+            };
+            let reference = reference.as_str().ok_or_else(|| {
+                Error::Config(format!(
+                    "saml2 plugin {} metadata_signer must be a signer name",
+                    plugin.name
+                ))
+            })?;
+            if !metadata_signer_names.contains(reference) {
+                return Err(Error::Config(format!(
+                    "saml2 plugin {} references unknown metadata signer {:?}",
+                    plugin.name, reference
+                )));
             }
         }
 
@@ -699,5 +810,114 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("duplicate microservice name"));
+    }
+
+    #[test]
+    fn one_named_metadata_signer_expands_for_both_saml_roles() {
+        let cfg = ProxyConfig::from_str(
+            r#"
+                base_url = "https://x"
+                state_encryption_key = "a-32-byte-or-longer-test-secret!!"
+
+                [[saml_metadata_signer]]
+                name = "common"
+                key_path = "keys/metadata.key"
+                cert_path = "keys/metadata.crt"
+
+                [[frontend]]
+                type = "saml2"
+                name = "idp"
+                [frontend.config]
+                metadata_signer = "common"
+
+                [[backend]]
+                type = "saml2"
+                name = "sp"
+                [backend.config]
+                metadata_signer = "common"
+            "#,
+        )
+        .unwrap();
+
+        let frontend = cfg.plugin_config_json(&cfg.frontends[0]).unwrap();
+        let backend = cfg.plugin_config_json(&cfg.backends[0]).unwrap();
+        let expected = serde_json::json!({
+            "key_path": "keys/metadata.key",
+            "cert_path": "keys/metadata.crt",
+        });
+        assert_eq!(frontend["metadata_signer"], expected);
+        assert_eq!(backend["metadata_signer"], expected);
+    }
+
+    #[test]
+    fn absent_metadata_signers_preserve_existing_plugin_config() {
+        let cfg = ProxyConfig::from_str(
+            r#"
+                base_url = "https://x"
+                state_encryption_key = "a-32-byte-or-longer-test-secret!!"
+
+                [[frontend]]
+                type = "saml2"
+                name = "idp"
+                [frontend.config]
+                idp_key_path = "keys/idp.key"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.saml_metadata_signers.is_empty());
+        assert_eq!(
+            cfg.plugin_config_json(&cfg.frontends[0]).unwrap(),
+            cfg.frontends[0].config_json()
+        );
+    }
+
+    #[test]
+    fn invalid_metadata_signer_authority_mapping_is_rejected() {
+        let base = r#"
+            base_url = "https://x"
+            state_encryption_key = "a-32-byte-or-longer-test-secret!!"
+        "#;
+        let cases = [
+            r#"
+                [[frontend]]
+                type = "saml2"
+                name = "idp"
+                [frontend.config]
+                metadata_signer = "missing"
+            "#,
+            r#"
+                [[saml_metadata_signer]]
+                name = "duplicate"
+                key_path = "a.key"
+                cert_path = "a.crt"
+                [[saml_metadata_signer]]
+                name = "duplicate"
+                key_path = "b.key"
+                cert_path = "b.crt"
+            "#,
+            r#"
+                [[saml_metadata_signer]]
+                name = ""
+                key_path = "a.key"
+                cert_path = "a.crt"
+            "#,
+            r#"
+                [[saml_metadata_signer]]
+                name = "common"
+                key_path = "a.key"
+                cert_path = "a.crt"
+                [[backend]]
+                type = "saml2"
+                name = "sp"
+                [backend.config]
+                metadata_signer = { name = "common" }
+            "#,
+        ];
+        for case in cases {
+            assert!(
+                ProxyConfig::from_str(&format!("{base}\n{case}")).is_err(),
+                "accepted invalid signer configuration: {case}"
+            );
+        }
     }
 }
