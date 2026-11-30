@@ -100,7 +100,12 @@ limit of 4096 live markers; when it is full, new completions fail closed without
 evicting replay records. With a non-expiring state cookie, consumed markers
 remain live for the process lifetime. Passive requests never receive
 interactive HTML: the frontend renders its ordinary interaction-required
-protocol error. An unhandled backendless request fails closed. This
+protocol error. Starting another frontend authentication transaction clears an
+older local continuation before request transforms run, so a failed transform
+cannot pair an old challenge with replaced frontend state. Stateful local
+authenticators use a deferred completion commit: reusable session state and its
+cookie are published only after the proxy accepts the continuation and can seal
+the response state. An unhandled backendless request fails closed. This
 protocol-neutral contract is intended for embedded applications; the shipped
 example is deliberately unsafe and development-only.
 

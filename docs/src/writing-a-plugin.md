@@ -82,6 +82,10 @@ pub enum MicroServiceAction {
     ResumeRequest { request: InternalData }, // resume the request-path pipeline
     ResumeResponse { response: InternalData }, // resume the response-path pipeline
     CompleteAuthentication { response: InternalData }, // finish this service's local flow
+    CompleteAuthenticationWithCommit { // finish, then publish reusable application state
+        response: InternalData,
+        commit: Box<dyn LocalAuthenticationCommit>,
+    },
 }
 pub enum LocalAuthenticationAction {
     Continue,
@@ -119,6 +123,18 @@ cookies. The process-local store rejects new completions after 4096 live markers
 rather than evicting replay protection. Local authenticators should additionally
 bind their own callback fields (for example with a constant-time compared nonce)
 because their form inputs remain application-specific.
+
+A local authenticator that creates reusable application state, such as a login
+session, must prepare that state and return
+`CompleteAuthenticationWithCommit`. The proxy calls its
+`LocalAuthenticationCommit` only after it accepts the continuation, accepts the
+response pipeline result, and successfully seals the resulting flow state. The
+commit returns the session cookies to emit. It must validate capacity and other
+fallible conditions before changing its store, and must leave no usable session
+when it returns an error. `CompleteAuthentication` remains appropriate for
+stateless completion. Starting any new frontend authentication transaction with
+the same flow cookie invalidates an older pending local continuation before
+request-path policy runs.
 
 ## Supporting types
 

@@ -63,6 +63,10 @@ The status route is `http://127.0.0.1:8080/example/status`; OIDC discovery is
 at `http://127.0.0.1:8080/oidc/.well-known/openid-configuration`. The chooser
 has Ada Admin, Sam Student, and Riley Reviewer. Sessions last one hour, are
 limited to 128 live entries, rotate after selection, and disappear on restart.
+Profile selection prepares a session, but the session and cookie are committed
+only after the core accepts and finalizes the one-time local-authentication
+continuation. A rejected or unsealable completion therefore creates no reusable
+login session.
 Logout at `http://127.0.0.1:8080/local-login/logout`.
 
 ### External RP walkthrough with fixed PKCE

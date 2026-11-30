@@ -103,7 +103,40 @@ pub enum MicroServiceAction {
     /// by this same micro-service. The proxy validates and consumes the
     /// encrypted continuation marker before accepting the response, restores
     /// the original requester, and starts the response pipeline at index zero.
+    /// This variant is for stateless completion; use
+    /// [`Self::CompleteAuthenticationWithCommit`] when completion creates a
+    /// reusable application session.
     CompleteAuthentication { response: InternalData },
+    /// Complete backendless authentication and atomically publish application
+    /// session state only after the proxy has accepted and finalized it.
+    ///
+    /// Use this variant when completing authentication creates reusable state
+    /// outside the encrypted flow cookie. The proxy invokes `commit` only
+    /// after validating the continuation, rendering the frontend response,
+    /// and successfully sealing the resulting flow state.
+    CompleteAuthenticationWithCommit {
+        /// The authenticated identity to send through the response pipeline.
+        response: InternalData,
+        /// The application-side state change to publish after finalization.
+        commit: Box<dyn LocalAuthenticationCommit>,
+    },
+}
+
+/// A deferred application-side commit for backendless authentication.
+///
+/// Implementations should perform all fallible validation before mutating
+/// reusable state. On success, returned cookie values are appended as
+/// `Set-Cookie` headers. The proxy drops the commit without calling it when
+/// continuation validation, response processing, or state sealing fails.
+#[async_trait::async_trait]
+pub trait LocalAuthenticationCommit: Send + Sync {
+    /// Publish the prepared authenticated session and return its cookies.
+    ///
+    /// # Errors
+    ///
+    /// Returning an error rejects the authentication response. Implementations
+    /// must not leave a usable session behind when returning an error.
+    async fn commit(self: Box<Self>) -> Result<Vec<String>>;
 }
 
 /// Result of a backendless authentication attempt by a micro-service.

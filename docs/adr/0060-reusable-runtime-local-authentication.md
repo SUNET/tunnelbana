@@ -30,6 +30,14 @@ instead of evicting a still-replayable marker. Passive flows reject interactive
 responses and use the frontend's normal interaction-required error. No handler
 means failure, never anonymous success.
 
+A new frontend authentication transaction invalidates any older local
+continuation before request-path policy runs. Local authenticators that create
+reusable application sessions return a deferred completion commit. The proxy
+executes it only after continuation validation, response processing, and
+successful state sealing; the commit publishes the session and returns its
+cookies. A rejected completion cannot therefore establish a reusable session
+or combine an older challenge with a newly stored frontend request.
+
 The `tunnelbana` crate becomes a library-plus-binary. `ServerBuilder` owns
 Actix, TLS, reqwest, Python initialization, built-in registration, route hooks,
 and bind/tracing choices. Registration order is built-ins, Python, downstream;
@@ -42,6 +50,8 @@ only selects the config path, enables tracing, and runs the builder.
   constructors intentionally through last-registration-wins semantics.
 - Local authentication stays independent of OIDC or SAML, while each frontend
   retains ownership of passive error rendering.
+- Stateful authenticators must make their deferred commit atomic: every error
+  path must leave no usable application session behind.
 - Replay state for interactive completion is process-local. Multi-process local
   authenticators would need a shared atomic continuation store before being
   appropriate for production. A restart also loses consumed markers; a

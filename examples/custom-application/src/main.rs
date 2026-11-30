@@ -8,8 +8,8 @@ use subtle::ConstantTimeEq;
 use tunnelbana_runtime::actix_web::{web, HttpResponse};
 use tunnelbana_runtime::core::{
     AuthenticationInformation, BuildContext, Context, Error, InternalData,
-    LocalAuthenticationAction, MicroService, MicroServiceAction, Registry, Response, Result, Route,
-    SubjectType,
+    LocalAuthenticationAction, LocalAuthenticationCommit, MicroService, MicroServiceAction,
+    Registry, Response, Result, Route, SubjectType,
 };
 use tunnelbana_runtime::ServerBuilder;
 
@@ -79,6 +79,58 @@ struct LocalLogin {
     sessions: Arc<Sessions>,
 }
 
+/// A prepared example session that is published only after the proxy accepts
+/// and finalizes the backendless authentication response.
+struct SessionCommit {
+    sessions: Arc<Sessions>,
+    session_id: String,
+    previous_session_id: Option<String>,
+    profile: Profile,
+    auth_time: String,
+}
+
+#[async_trait::async_trait]
+impl LocalAuthenticationCommit for SessionCommit {
+    /// Atomically replace the previous example session and return its cookie.
+    async fn commit(self: Box<Self>) -> Result<Vec<String>> {
+        let now = Instant::now();
+        let mut sessions = self
+            .sessions
+            .active
+            .lock()
+            .map_err(|_| Error::Internal("example session cache lock was poisoned".into()))?;
+        // Validate capacity before removing or inserting anything so every
+        // error leaves the application session store unchanged.
+        sessions.retain(|_, session| session.expires > now);
+        let replaces_live_session = self
+            .previous_session_id
+            .as_ref()
+            .is_some_and(|id| sessions.contains_key(id));
+        if sessions.len() >= MAX_SESSIONS && !replaces_live_session {
+            return Err(Error::Authn("example session capacity is exhausted".into()));
+        }
+        if let Some(previous_session_id) = &self.previous_session_id {
+            sessions.remove(previous_session_id);
+        }
+        sessions.insert(
+            self.session_id.clone(),
+            Session {
+                profile: self.profile,
+                auth_time: self.auth_time,
+                expires: now + SESSION_TTL,
+            },
+        );
+        drop(sessions);
+
+        // Secure is intentionally absent because this demo is bound to plain
+        // HTTP localhost. Production authentication must not copy this cookie.
+        Ok(vec![format!(
+            "{SESSION_COOKIE}={}; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax",
+            self.session_id
+        )])
+    }
+}
+
 impl LocalLogin {
     fn build(context: &BuildContext, sessions: Arc<Sessions>) -> Result<Box<dyn MicroService>> {
         Ok(Box::new(Self {
@@ -138,37 +190,16 @@ impl LocalLogin {
             .ok_or_else(|| Error::Authn("unknown example profile".into()))?;
         let session_id = random_token();
         let auth_time = current_auth_time()?;
-        let now = Instant::now();
-        let mut sessions = self
-            .sessions
-            .active
-            .lock()
-            .map_err(|_| Error::Internal("example session cache lock was poisoned".into()))?;
-        // Expiry is reclaimed before the hard capacity check so dead sessions
-        // never prevent a new selection.
-        sessions.retain(|_, session| session.expires > now);
-        if let Some(old_id) = context.request.cookies.get(SESSION_COOKIE) {
-            sessions.remove(old_id);
-        }
-        if sessions.len() >= MAX_SESSIONS {
-            return Err(Error::Authn("example session capacity is exhausted".into()));
-        }
-        sessions.insert(
-            session_id.clone(),
-            Session {
-                profile,
-                auth_time: auth_time.clone(),
-                expires: now + SESSION_TTL,
-            },
-        );
-        drop(sessions);
-        // Secure is intentionally absent because this demo is bound to plain
-        // HTTP localhost. Production authentication must not copy this cookie.
-        context.set_cookies.push(format!(
-            "{SESSION_COOKIE}={session_id}; Path=/; Max-Age=3600; HttpOnly; SameSite=Lax"
-        ));
-        Ok(MicroServiceAction::CompleteAuthentication {
+        let commit = SessionCommit {
+            sessions: Arc::clone(&self.sessions),
+            session_id,
+            previous_session_id: context.request.cookies.get(SESSION_COOKIE).cloned(),
+            profile,
+            auth_time: auth_time.clone(),
+        };
+        Ok(MicroServiceAction::CompleteAuthenticationWithCommit {
             response: profile_response(profile, auth_time),
+            commit: Box::new(commit),
         })
     }
 
@@ -370,13 +401,16 @@ mod tests {
         )
     }
 
-    fn select(service: &LocalLogin, profile: &str) -> (Context, InternalData) {
+    async fn select(service: &LocalLogin, profile: &str) -> (Context, InternalData) {
         let nonce = random_token();
         let mut context = selection_context(&nonce, &[("nonce", &nonce), ("profile", profile)]);
-        let response = match service.select(&mut context).unwrap() {
-            MicroServiceAction::CompleteAuthentication { response } => response,
+        let (response, commit) = match service.select(&mut context).unwrap() {
+            MicroServiceAction::CompleteAuthenticationWithCommit { response, commit } => {
+                (response, commit)
+            }
             _ => panic!("selection did not complete authentication"),
         };
+        context.set_cookies.extend(commit.commit().await.unwrap());
         (context, response)
     }
 
@@ -393,37 +427,39 @@ mod tests {
 
     #[test]
     fn every_profile_completes_with_expected_identity_and_claims() {
-        for profile in PROFILES {
-            let service = service();
-            let (context, response) = select(&service, profile.id);
-            assert_eq!(response.subject_id.as_deref(), Some(profile.subject));
-            assert_eq!(response.attr_first("name"), Some(profile.name));
-            assert_eq!(response.attr_first("mail"), Some(profile.email));
-            assert_eq!(
-                response.attr_first("affiliation"),
-                Some(profile.affiliation)
-            );
-            assert_eq!(
-                response.attributes["roles"],
-                profile
-                    .roles
-                    .iter()
-                    .copied()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                response.attributes["groups"],
-                profile
-                    .groups
-                    .iter()
-                    .copied()
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            );
-            assert!(context.set_cookies[0].contains("HttpOnly"));
-            assert!(context.set_cookies[0].contains("SameSite=Lax"));
-        }
+        tunnelbana_runtime::actix_web::rt::System::new().block_on(async {
+            for profile in PROFILES {
+                let service = service();
+                let (context, response) = select(&service, profile.id).await;
+                assert_eq!(response.subject_id.as_deref(), Some(profile.subject));
+                assert_eq!(response.attr_first("name"), Some(profile.name));
+                assert_eq!(response.attr_first("mail"), Some(profile.email));
+                assert_eq!(
+                    response.attr_first("affiliation"),
+                    Some(profile.affiliation)
+                );
+                assert_eq!(
+                    response.attributes["roles"],
+                    profile
+                        .roles
+                        .iter()
+                        .copied()
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    response.attributes["groups"],
+                    profile
+                        .groups
+                        .iter()
+                        .copied()
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                );
+                assert!(context.set_cookies[0].contains("HttpOnly"));
+                assert!(context.set_cookies[0].contains("SameSite=Lax"));
+            }
+        });
     }
 
     #[test]
@@ -455,43 +491,59 @@ mod tests {
 
     #[test]
     fn capacity_is_enforced_after_expiry_pruning() {
-        let service = service();
-        {
-            let mut active = service.sessions.active.lock().unwrap();
-            for index in 0..MAX_SESSIONS {
-                active.insert(
-                    format!("session-{index}"),
-                    Session {
-                        profile: PROFILES[0],
-                        auth_time: "2026-01-01T00:00:00Z".into(),
-                        expires: Instant::now() + SESSION_TTL,
-                    },
-                );
+        tunnelbana_runtime::actix_web::rt::System::new().block_on(async {
+            let service = service();
+            {
+                let mut active = service.sessions.active.lock().unwrap();
+                for index in 0..MAX_SESSIONS {
+                    active.insert(
+                        format!("session-{index}"),
+                        Session {
+                            profile: PROFILES[0],
+                            auth_time: "2026-01-01T00:00:00Z".into(),
+                            expires: Instant::now() + SESSION_TTL,
+                        },
+                    );
+                }
             }
-        }
-        let nonce = random_token();
-        let mut full = selection_context(&nonce, &[("nonce", &nonce), ("profile", "ada")]);
-        assert!(service.select(&mut full).is_err());
+            let nonce = random_token();
+            let mut full = selection_context(&nonce, &[("nonce", &nonce), ("profile", "ada")]);
+            let commit = match service.select(&mut full).unwrap() {
+                MicroServiceAction::CompleteAuthenticationWithCommit { commit, .. } => commit,
+                _ => panic!("selection did not stage authentication"),
+            };
+            assert!(full.set_cookies.is_empty());
+            assert!(commit.commit().await.is_err());
+            assert_eq!(service.sessions.active.lock().unwrap().len(), MAX_SESSIONS);
 
-        service.sessions.active.lock().unwrap().insert(
-            "expired".into(),
-            Session {
-                profile: PROFILES[0],
-                auth_time: "2026-01-01T00:00:00Z".into(),
-                expires: Instant::now(),
-            },
-        );
-        service.sessions.active.lock().unwrap().remove("session-0");
-        let nonce = random_token();
-        let mut after_prune = selection_context(&nonce, &[("nonce", &nonce), ("profile", "ada")]);
-        assert!(service.select(&mut after_prune).is_ok());
+            service.sessions.active.lock().unwrap().insert(
+                "expired".into(),
+                Session {
+                    profile: PROFILES[0],
+                    auth_time: "2026-01-01T00:00:00Z".into(),
+                    expires: Instant::now(),
+                },
+            );
+            service.sessions.active.lock().unwrap().remove("session-0");
+            let nonce = random_token();
+            let mut after_prune =
+                selection_context(&nonce, &[("nonce", &nonce), ("profile", "ada")]);
+            let commit = match service.select(&mut after_prune).unwrap() {
+                MicroServiceAction::CompleteAuthenticationWithCommit { commit, .. } => commit,
+                _ => panic!("selection did not stage authentication"),
+            };
+            assert!(after_prune.set_cookies.is_empty());
+            let cookies = commit.commit().await.unwrap();
+            assert_eq!(cookies.len(), 1);
+            assert!(cookies[0].starts_with(SESSION_COOKIE));
+        });
     }
 
     #[test]
     fn session_reuse_force_login_and_logout_work() {
         tunnelbana_runtime::actix_web::rt::System::new().block_on(async {
             let service = service();
-            let (selected, _) = select(&service, "sam");
+            let (selected, _) = select(&service, "sam").await;
             let session_id = selected.set_cookies[0]
                 .split(';')
                 .next()

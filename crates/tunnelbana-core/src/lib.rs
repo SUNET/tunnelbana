@@ -29,7 +29,8 @@ pub use grindvakt::http::{HttpClient, HttpFetchResponse, HttpRequestData, Respon
 pub use internal::{AuthenticationInformation, InternalData, SubjectType};
 pub use plugin::{
     Backend, BackendAction, BuildContext, Frontend, FrontendAction, LocalAuthenticationAction,
-    MicroService, MicroServiceAction, MicroServiceResponseAction, Registry, Route,
+    LocalAuthenticationCommit, MicroService, MicroServiceAction, MicroServiceResponseAction,
+    Registry, Route,
 };
 pub use proxy::{Proxy, ProxyBuilder};
 pub use state::{State, StateSealer};

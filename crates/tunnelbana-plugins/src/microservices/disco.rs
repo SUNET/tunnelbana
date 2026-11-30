@@ -384,6 +384,9 @@ mod tests {
             MicroServiceAction::CompleteAuthentication { .. } => {
                 panic!("expected a request resume")
             }
+            MicroServiceAction::CompleteAuthenticationWithCommit { .. } => {
+                panic!("expected a request resume")
+            }
         };
         assert_eq!(request.requester.as_deref(), Some("sp-a"));
         assert_eq!(ret.target_frontend.as_deref(), Some("OIDC"));
