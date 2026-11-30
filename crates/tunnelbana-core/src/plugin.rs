@@ -359,8 +359,8 @@ impl BuildContext {
     }
 }
 
-type FrontendCtor = fn(&BuildContext) -> Result<Box<dyn Frontend>>;
-type BackendCtor = fn(&BuildContext) -> Result<Box<dyn Backend>>;
+type FrontendCtor = Arc<dyn Fn(&BuildContext) -> Result<Box<dyn Frontend>> + Send + Sync + 'static>;
+type BackendCtor = Arc<dyn Fn(&BuildContext) -> Result<Box<dyn Backend>> + Send + Sync + 'static>;
 type MicroServiceCtor =
     Arc<dyn Fn(&BuildContext) -> Result<Box<dyn MicroService>> + Send + Sync + 'static>;
 
@@ -377,11 +377,19 @@ impl Registry {
         Self::default()
     }
 
-    pub fn register_frontend(&mut self, kind: &str, ctor: FrontendCtor) {
-        self.frontends.insert(kind.to_string(), ctor);
+    /// Register a capturing constructor; the last registration wins.
+    pub fn register_frontend<F>(&mut self, kind: &str, ctor: F)
+    where
+        F: Fn(&BuildContext) -> Result<Box<dyn Frontend>> + Send + Sync + 'static,
+    {
+        self.frontends.insert(kind.to_string(), Arc::new(ctor));
     }
-    pub fn register_backend(&mut self, kind: &str, ctor: BackendCtor) {
-        self.backends.insert(kind.to_string(), ctor);
+    /// Register a capturing constructor; the last registration wins.
+    pub fn register_backend<F>(&mut self, kind: &str, ctor: F)
+    where
+        F: Fn(&BuildContext) -> Result<Box<dyn Backend>> + Send + Sync + 'static,
+    {
+        self.backends.insert(kind.to_string(), Arc::new(ctor));
     }
     pub fn register_microservice<F>(&mut self, kind: &str, ctor: F)
     where
@@ -438,5 +446,52 @@ impl HttpClient for NullHttpClient {
         Err(crate::error::Error::Internal(
             "no http client configured".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod registry_capture_tests {
+    use super::*;
+
+    #[test]
+    fn frontend_and_backend_capture_clone_and_replace_state() {
+        let bx = BuildContext {
+            name: "test".into(),
+            base_url: "https://example.test".into(),
+            config: serde_json::json!({}),
+            attribute_mapper: Arc::new(crate::attributes::AttributeMapper::default()),
+            http_client: Arc::new(NullHttpClient),
+            secret: "secret".into(),
+            previous_secrets: vec![],
+        };
+        let mut registry = Registry::new();
+        let state = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for generation in [1, 2] {
+            let captured = state.clone();
+            registry.register_frontend("captured", move |_| {
+                let connection = captured.clone();
+                connection.lock().unwrap().push(("frontend", generation));
+                Err(crate::error::Error::Config("test constructor".into()))
+            });
+            let captured = state.clone();
+            registry.register_backend("captured", move |_| {
+                let connection = captured.clone();
+                connection.lock().unwrap().push(("backend", generation));
+                Err(crate::error::Error::Config("test constructor".into()))
+            });
+        }
+        for _ in 0..2 {
+            assert!(registry.build_frontend("captured", &bx).is_err());
+            assert!(registry.build_backend("captured", &bx).is_err());
+        }
+        assert_eq!(
+            *state.lock().unwrap(),
+            vec![
+                ("frontend", 2),
+                ("backend", 2),
+                ("frontend", 2),
+                ("backend", 2)
+            ]
+        );
     }
 }

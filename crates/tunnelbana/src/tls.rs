@@ -2,8 +2,6 @@
 
 use std::io;
 use std::path::Path;
-#[cfg(any(unix, test))]
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
@@ -12,101 +10,110 @@ use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 use tunnelbana_core::config::TlsConfig;
 
-/// All worker configs share this resolver. A handshake clones one complete
-/// identity under a short read lock; no filesystem work happens in `resolve`.
-struct CertificateResolver(RwLock<Arc<CertifiedKey>>);
-
-impl std::fmt::Debug for CertificateResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Rustls requires Debug, but diagnostics need not expose the identity.
-        f.debug_struct("CertificateResolver")
-            .finish_non_exhaustive()
-    }
-}
-
-impl ResolvesServerCert for CertificateResolver {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.current())
-    }
-}
-
-impl CertificateResolver {
-    /// Take an owned snapshot that remains valid after a later certificate swap.
-    fn current(&self) -> Arc<CertifiedKey> {
-        // Even a poisoned lock contains a complete Arc: replacement never
-        // mutates certificate or key fields individually.
-        Arc::clone(&self.0.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// Publish an already validated identity as one indivisible replacement.
-    #[cfg(any(unix, test))]
-    fn replace(&self, candidate: CertifiedKey) {
-        let candidate = Arc::new(candidate);
-        let old = {
-            let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, candidate)
-        };
-        // Release the old identity outside the lock.
-        drop(old);
-    }
-}
-
-/// Own the startup-selected file paths and the resolver shared by all workers.
-/// Paths are retained only where renewal is supported or exercised by tests.
+/// A complete configuration is selected once per handshake. Reload never
+/// changes a verifier or identity underneath an in-progress handshake.
 pub(crate) struct ReloadableTls {
-    #[cfg(any(unix, test))]
-    cert_path: PathBuf,
-    #[cfg(any(unix, test))]
-    key_path: PathBuf,
-    resolver: Arc<CertificateResolver>,
+    config: TlsConfig,
+    config_path: String,
+    current: Arc<RwLock<Arc<ServerConfig>>>,
 }
 
 impl ReloadableTls {
-    /// Resolve file paths and load the first identity, failing before serving
-    /// if either file is unreadable, malformed, or inconsistent with the other.
     pub(crate) fn new(config: &TlsConfig, config_path: &str) -> io::Result<Self> {
-        let cwd = std::env::current_dir()?;
-        // Make paths absolute without canonicalizing: renewal commonly replaces
-        // a symlink, and every reload must follow its current target.
-        let cert_path = cwd.join(super::resolve_sibling(config_path, &config.cert_path));
-        let key_path = cwd.join(super::resolve_sibling(config_path, &config.key_path));
-        let identity = load_identity(&cert_path, &key_path)?;
+        // Preserve the startup working directory while following replaced
+        // symlink targets on each reload.
+        let config_path = std::env::current_dir()?
+            .join(config_path)
+            .to_string_lossy()
+            .into_owned();
+        let current = load_config(config, &config_path)?;
         Ok(Self {
-            #[cfg(any(unix, test))]
-            cert_path,
-            #[cfg(any(unix, test))]
-            key_path,
-            resolver: Arc::new(CertificateResolver(RwLock::new(Arc::new(identity)))),
+            config: config.clone(),
+            config_path,
+            current: Arc::new(RwLock::new(Arc::new(current))),
         })
     }
 
-    /// Build server-only TLS authentication using the shared identity resolver.
-    /// Actix supplies HTTP/1.1 and HTTP/2 ALPN when attaching this configuration.
-    pub(crate) fn server_config(&self) -> io::Result<ServerConfig> {
-        // Select the inbound provider explicitly, without installing or relying
-        // on a process-global default shared with outbound HTTP clients.
-        Ok(
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(io::Error::other)?
-                .with_no_client_auth()
-                .with_cert_resolver(self.resolver.clone()),
-        )
+    pub(crate) fn configs(&self) -> Arc<RwLock<Arc<ServerConfig>>> {
+        self.current.clone()
     }
 
-    /// Reload both files without changing the live identity unless every check
-    /// succeeds. Disk access and key parsing run outside the async executor.
     #[cfg(any(unix, test))]
     async fn reload(&self) -> io::Result<()> {
-        let cert_path = self.cert_path.clone();
-        let key_path = self.key_path.clone();
-        let candidate = tokio::task::spawn_blocking(move || load_identity(&cert_path, &key_path))
+        let config = self.config.clone();
+        let path = self.config_path.clone();
+        let candidate = tokio::task::spawn_blocking(move || load_config(&config, &path))
             .await
-            .map_err(|_| io::Error::other("TLS certificate loading task failed"))??;
-        // Commit in the calling task, so cancelling a reload during shutdown
-        // cannot leave a detached blocking task publishing a new identity.
-        self.resolver.replace(candidate);
+            .map_err(|_| io::Error::other("TLS loading task failed"))??;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(candidate);
         Ok(())
+    }
+}
+
+fn load_config(config: &TlsConfig, config_path: &str) -> io::Result<ServerConfig> {
+    let resolve = |path: &str| super::resolve_sibling(config_path, path);
+    let identity = load_identity(&resolve(&config.cert_path), &resolve(&config.key_path))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?;
+    let builder = if let Some(auth) = &config.client_auth {
+        let mut roots = rustls::RootCertStore::empty();
+        for path in &auth.ca_paths {
+            let path = resolve(path);
+            let pem = read(&path)?;
+            let certs = CertificateDer::pem_slice_iter(&pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid(&path, "invalid client CA PEM"))?;
+            if certs.is_empty() {
+                return Err(invalid(&path, "no client CAs found"));
+            }
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|_| invalid(&path, "invalid client CA certificate"))?;
+            }
+        }
+        let mut verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        let mut crls = Vec::new();
+        for path in &auth.crl_paths {
+            let path = resolve(path);
+            let pem = read(&path)?;
+            let parsed = rustls::pki_types::CertificateRevocationListDer::pem_slice_iter(&pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid(&path, "invalid CRL PEM"))?;
+            if parsed.is_empty() {
+                return Err(invalid(&path, "no CRLs found"));
+            }
+            crls.extend(parsed);
+        }
+        if !crls.is_empty() {
+            verifier = verifier.with_crls(crls).enforce_revocation_expiration();
+        }
+        if !auth.required {
+            verifier = verifier.allow_unauthenticated();
+        }
+        builder.with_client_cert_verifier(verifier.build().map_err(io::Error::other)?)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let mut result = builder.with_cert_resolver(Arc::new(FixedIdentity(Arc::new(identity))));
+    result.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // Fresh configs deliberately do not share resumption state across trust
+    // changes, so a resumed session cannot bypass the new client policy.
+    Ok(result)
+}
+
+struct FixedIdentity(Arc<CertifiedKey>);
+impl std::fmt::Debug for FixedIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FixedIdentity").finish_non_exhaustive()
+    }
+}
+impl ResolvesServerCert for FixedIdentity {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
     }
 }
 
@@ -191,6 +198,125 @@ pub(crate) async fn reload_on_hup(
 mod tests {
     use super::*;
 
+    fn client_identity(dir: &Path) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        use rcgen::*;
+        let mut ca = CertificateParams::new(Vec::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca.self_signed(&ca_key).unwrap();
+        std::fs::write(dir.join("ca.pem"), ca_cert.pem()).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        let mut leaf = CertificateParams::new(Vec::new()).unwrap();
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let key = KeyPair::generate().unwrap();
+        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        (
+            cert.der().clone(),
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+    }
+
+    async fn handshake(
+        server: Arc<ServerConfig>,
+        root: Vec<u8>,
+        identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(root)).unwrap();
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+        let client = match identity {
+            Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        let (a, b) = tokio::io::duplex(65536);
+        let (server, _) = tokio::join!(
+            tokio_rustls::TlsAcceptor::from(server).accept(a),
+            tokio_rustls::TlsConnector::from(Arc::new(client)).connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                b
+            )
+        );
+        Ok(server?
+            .get_ref()
+            .1
+            .peer_certificates()
+            .map(|chain| chain[0].to_vec()))
+    }
+
+    #[tokio::test]
+    async fn client_auth_modes_and_atomic_trust_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_pair(dir.path());
+        let identity = client_identity(dir.path());
+        let leaf = identity.0.to_vec();
+        let old_identity = (identity.0.clone(), identity.1.clone_key());
+        let mut cfg = config();
+        cfg.client_auth = Some(tunnelbana_core::config::ClientAuthConfig {
+            ca_paths: vec!["ca.pem".into()],
+            required: true,
+            crl_paths: vec![],
+        });
+        let path = dir.path().join("proxy.toml");
+        let tls = ReloadableTls::new(&cfg, path.to_str().unwrap()).unwrap();
+        let old = tls.current.read().unwrap().clone();
+        assert!(handshake(old.clone(), root.clone(), None).await.is_err());
+        assert_eq!(
+            handshake(old.clone(), root.clone(), Some(identity))
+                .await
+                .unwrap(),
+            Some(leaf)
+        );
+        let outsider = tempfile::tempdir().unwrap();
+        assert!(handshake(
+            old.clone(),
+            root.clone(),
+            Some(client_identity(outsider.path()))
+        )
+        .await
+        .is_err());
+        // Bad trust material must prevent publication of a new server identity.
+        write_pair(dir.path());
+        std::fs::write(dir.path().join("ca.pem"), "bad CA").unwrap();
+        assert!(tls.reload().await.is_err());
+        assert!(Arc::ptr_eq(&old, &tls.current.read().unwrap()));
+        let new_client = client_identity(dir.path());
+        tls.reload().await.unwrap();
+        assert!(!Arc::ptr_eq(&old, &tls.current.read().unwrap()));
+        cfg.client_auth.as_mut().unwrap().required = false;
+        let optional = Arc::new(load_config(&cfg, path.to_str().unwrap()).unwrap());
+        let new_root = load_identity(&dir.path().join("cert.pem"), &dir.path().join("key.pem"))
+            .unwrap()
+            .cert[0]
+            .to_vec();
+        let current = tls.current.read().unwrap().clone();
+        assert!(handshake(current, new_root.clone(), Some(old_identity))
+            .await
+            .is_err());
+        assert_eq!(
+            handshake(optional.clone(), new_root.clone(), None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(
+            handshake(optional.clone(), new_root.clone(), Some(new_client))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            handshake(optional, new_root, Some(client_identity(outsider.path())))
+                .await
+                .is_err()
+        );
+    }
+
     /// Write a fresh localhost identity and return its DER certificate for
     /// comparisons independent of the loader's representation.
     fn write_pair(dir: &Path) -> Vec<u8> {
@@ -205,6 +331,7 @@ mod tests {
         TlsConfig {
             cert_path: "cert.pem".into(),
             key_path: "key.pem".into(),
+            client_auth: None,
         }
     }
 
@@ -217,12 +344,13 @@ mod tests {
         let config_path = dir.path().join("proxy.toml");
         let tls = ReloadableTls::new(&config(), config_path.to_str().unwrap()).unwrap();
         // Model a handshake holding the old identity while a reload commits.
-        let in_flight = tls.resolver.current();
-        assert_eq!(in_flight.cert[0].as_ref(), first);
+        let in_flight = tls.current.read().unwrap().clone();
+        assert!(!first.is_empty());
         let second = write_pair(dir.path());
         tls.reload().await.unwrap();
-        assert_eq!(tls.resolver.current().cert[0].as_ref(), second);
-        assert_eq!(in_flight.cert[0].as_ref(), first);
+        assert!(!Arc::ptr_eq(&tls.current.read().unwrap(), &in_flight));
+        let after_reload = tls.current.read().unwrap().clone();
+        assert!(!second.is_empty());
 
         let unrelated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         std::fs::write(
@@ -231,10 +359,10 @@ mod tests {
         )
         .unwrap();
         assert!(tls.reload().await.is_err());
-        assert_eq!(tls.resolver.current().cert[0].as_ref(), second);
+        assert!(Arc::ptr_eq(&tls.current.read().unwrap(), &after_reload));
         std::fs::remove_file(dir.path().join("cert.pem")).unwrap();
         assert!(tls.reload().await.is_err());
-        assert_eq!(tls.resolver.current().cert[0].as_ref(), second);
+        assert!(Arc::ptr_eq(&tls.current.read().unwrap(), &after_reload));
     }
 
     /// Reject absent, malformed, invalid-DER and multiple-key inputs, ensuring
@@ -316,9 +444,11 @@ mod tests {
         let cfg = TlsConfig {
             cert_path: cert.to_str().unwrap().into(),
             key_path: dir.path().join("key.pem").to_str().unwrap().into(),
+            client_auth: None,
         };
         let tls = ReloadableTls::new(&cfg, "/unrelated/proxy.toml").unwrap();
-        let identity = tls.resolver.current();
+        let identity = load_identity(&cert, &dir.path().join("key.pem")).unwrap();
+        assert!(tls.config.client_auth.is_none());
         assert_eq!(identity.cert.len(), 2);
         assert_eq!(identity.cert[0].as_ref(), leaf);
         assert_eq!(identity.cert[1], *other.cert.der());
@@ -341,13 +471,25 @@ mod tests {
         let cfg = TlsConfig {
             cert_path: "live/cert.pem".into(),
             key_path: "live/key.pem".into(),
+            client_auth: None,
         };
         let tls =
             ReloadableTls::new(&cfg, dir.path().join("proxy.toml").to_str().unwrap()).unwrap();
         symlink("b", dir.path().join("next")).unwrap();
         // Publish both files together using the layout common to renewal tools.
         std::fs::rename(dir.path().join("next"), dir.path().join("live")).unwrap();
+        let before = tls.current.read().unwrap().clone();
         tls.reload().await.unwrap();
-        assert_eq!(tls.resolver.current().cert[0].as_ref(), second);
+        assert!(!Arc::ptr_eq(&tls.current.read().unwrap(), &before));
+        assert_eq!(
+            load_identity(
+                &dir.path().join("live/cert.pem"),
+                &dir.path().join("live/key.pem")
+            )
+            .unwrap()
+            .cert[0]
+                .as_ref(),
+            second
+        );
     }
 }

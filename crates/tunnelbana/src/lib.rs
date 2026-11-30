@@ -33,6 +33,7 @@ pub struct ServerBuilder {
     route_configurators: Vec<RouteConfigurator>,
     bind: Option<String>,
     initialize_tracing: bool,
+    completion_store: Option<Arc<dyn tunnelbana_oidc::ReplayStore>>,
 }
 
 impl Default for ServerBuilder {
@@ -52,7 +53,17 @@ impl ServerBuilder {
             route_configurators: Vec::new(),
             bind: None,
             initialize_tracing: false,
+            completion_store: None,
         }
+    }
+
+    /// Configure shared atomic local-authentication completion protection.
+    pub fn with_local_completion_store(
+        mut self,
+        store: Arc<dyn tunnelbana_oidc::ReplayStore>,
+    ) -> Self {
+        self.completion_store = Some(store);
+        self
     }
 
     /// Register downstream plugin constructors after built-ins and Python.
@@ -127,17 +138,40 @@ impl ServerBuilder {
         tracing::info!(base_url = %config.base_url, %bind, scheme, "starting tunnelbana");
 
         let index_page = web::Data::new(load_index_page(&config, &config_path)?);
-        let proxy = web::Data::new(Arc::new(build_proxy(
-            config,
-            &config_path,
-            self.registry_extensions,
-        )?));
+        let mut proxy = build_proxy(config, &config_path, self.registry_extensions)?;
+        if let Some(store) = self.completion_store {
+            proxy = proxy.with_local_completion_store(store);
+        }
+        let proxy = web::Data::new(Arc::new(proxy));
         let route_configurators = self.route_configurators;
 
-        let server = HttpServer::new(move || {
+        let factory = move || {
             // Actix selects the first matching resource. Keep reserved routes
             // first, application hooks second, and the proxy catch-all last.
             let mut app = App::new()
+                .wrap_fn(|mut request, service| {
+                    // AppConfig has no public secure constructor. Set the URI
+                    // scheme from authenticated transport before Actix builds
+                    // ConnectionInfo for application handlers.
+                    if request.conn_data::<TlsConnection>().is_some() {
+                        let mut parts = request.uri().clone().into_parts();
+                        parts.scheme = Some(actix_web::http::uri::Scheme::HTTPS);
+                        if parts.authority.is_none() {
+                            parts.authority = request
+                                .headers()
+                                .get("host")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse().ok())
+                                .or_else(|| {
+                                    Some(actix_web::http::uri::Authority::from_static("localhost"))
+                                });
+                        }
+                        if let Ok(uri) = actix_web::http::Uri::from_parts(parts) {
+                            request.head_mut().uri = uri;
+                        }
+                    }
+                    actix_service::Service::call(service, request)
+                })
                 .app_data(proxy.clone())
                 .app_data(index_page.clone())
                 .route("/", web::get().to(index))
@@ -148,12 +182,73 @@ impl ServerBuilder {
                 app = app.configure(move |service| configure(service));
             }
             app.default_service(web::to(handle))
-        });
+        };
         let server = match &tls {
-            Some(tls) => server.bind_rustls_0_23(&bind, tls.server_config()?)?,
-            None => server.bind(&bind)?,
-        }
-        .run();
+            Some(tls) => {
+                use actix_service::{
+                    fn_service, map_config, IntoServiceFactory, ServiceFactoryExt,
+                };
+                let configs = tls.configs();
+                actix_server::Server::build()
+                    .bind("https", &bind, move || {
+                        let configs = configs.clone();
+                        let handshakes = Arc::new(tokio::sync::Semaphore::new(256));
+                        let accept = fn_service(move |stream: actix_rt::net::TcpStream| {
+                            let config = configs.read().unwrap_or_else(|e| e.into_inner()).clone();
+                            let permit = handshakes.clone().try_acquire_owned();
+                            async move {
+                                let _permit = permit.map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::WouldBlock,
+                                        "TLS handshake capacity exhausted",
+                                    )
+                                })?;
+                                let peer = stream.peer_addr().ok();
+                                let stream = tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    tokio_rustls::TlsAcceptor::from(config).accept(stream),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "TLS handshake timed out",
+                                    )
+                                })??;
+                                let protocol = if stream.get_ref().1.alpn_protocol() == Some(b"h2")
+                                {
+                                    actix_http::Protocol::Http2
+                                } else {
+                                    actix_http::Protocol::Http1
+                                };
+                                Ok::<_, std::io::Error>((stream, protocol, peer))
+                            }
+                        });
+                        let app = factory()
+                            .into_factory()
+                            .map_err(|e: actix_web::Error| e.error_response());
+                        let http = actix_http::HttpService::build()
+                            .on_connect_ext(
+                                |stream: &tokio_rustls::server::TlsStream<
+                                    actix_rt::net::TcpStream,
+                                >,
+                                 ext| {
+                                    ext.insert(TlsConnection);
+                                    if let Some(chain) = stream.get_ref().1.peer_certificates() {
+                                        ext.insert(core::context::VerifiedPeerCertificate {
+                                            chain: chain.iter().map(|cert| cert.to_vec()).collect(),
+                                        });
+                                    }
+                                },
+                            )
+                            .finish(map_config(app, |_| actix_web::dev::AppConfig::default()))
+                            .map_err(|e| std::io::Error::other(format!("{e}")));
+                        accept.and_then(http)
+                    })?
+                    .run()
+            }
+            None => HttpServer::new(factory).bind(&bind)?.run(),
+        };
 
         #[cfg(unix)]
         {
@@ -306,8 +401,19 @@ async fn handle(
     body: web::Bytes,
     proxy: web::Data<Arc<core::Proxy>>,
 ) -> HttpResponse {
-    to_actix(proxy.run(build_request_data(&req, &body)).await)
+    to_actix(
+        proxy
+            .run_with_peer_certificate(
+                build_request_data(&req, &body),
+                req.conn_data::<core::context::VerifiedPeerCertificate>()
+                    .cloned(),
+            )
+            .await,
+    )
 }
+
+#[derive(Clone)]
+struct TlsConnection;
 
 fn build_request_data(req: &HttpRequest, body: &web::Bytes) -> HttpRequestData {
     let query_pairs = form_urlencoded_parse(req.query_string());
@@ -333,11 +439,19 @@ fn build_request_data(req: &HttpRequest, body: &web::Bytes) -> HttpRequestData {
         .filter_map(|value| value.to_str().ok())
         .flat_map(parse_cookies)
         .collect();
+    let connection_info = req.connection_info();
     let uri = format!(
         "{}://{}{}",
-        req.connection_info().scheme(),
+        if req.conn_data::<TlsConnection>().is_some() {
+            "https"
+        } else {
+            connection_info.scheme()
+        },
         req.connection_info().host(),
         req.uri()
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/")
     );
     HttpRequestData {
         path: req.path().trim_start_matches('/').to_string(),
@@ -382,6 +496,128 @@ mod tests {
     use super::*;
     use actix_web::{http::StatusCode, test as awtest};
     use tunnelbana_core::{Context, Error, Frontend, FrontendAction, InternalData, Result, Route};
+
+    #[tokio::test]
+    async fn tls_routes_receive_transport_identity_and_ignore_certificate_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let config_path = dir.path().join("proxy.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+base_url = "https://localhost"
+state_encryption_key = "a-shared-secret-with-at-least-32-bytes"
+[tls]
+cert_path = "cert.pem"
+key_path = "key.pem"
+[tls.client_auth]
+ca_paths = ["cert.pem"]
+required = false
+"#,
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            actix_web::rt::System::new().block_on(async move {
+                let server = ServerBuilder::new()
+                    .bind(address.to_string())
+                    .configure_routes(|routes| {
+                        routes.route(
+                            "/peer",
+                            web::get().to(|request: HttpRequest| async move {
+                                HttpResponse::Ok().body(format!(
+                                    "{}:{}",
+                                    request
+                                        .conn_data::<core::context::VerifiedPeerCertificate>()
+                                        .is_some(),
+                                    request.connection_info().scheme()
+                                ))
+                            }),
+                        );
+                    })
+                    .run(config_path);
+                tokio::select! { result = server => result.unwrap(), _ = stopped => {} }
+                actix_web::rt::System::current().stop();
+            });
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pair.cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connection = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                    break stream;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                connection,
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nX-Client-Cert: forged\r\nX-SSL-Client-Verify: SUCCESS\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(String::from_utf8_lossy(&response).ends_with("false:https"));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pair.cert.der().clone()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![pair.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tokio::net::TcpStream::connect(address).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        response.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = stop.send(());
+        thread.join().unwrap();
+        assert!(String::from_utf8_lossy(&response).ends_with("true:https"));
+    }
 
     #[actix_web::test]
     async fn request_adapter_preserves_duplicate_protocol_parameters() {

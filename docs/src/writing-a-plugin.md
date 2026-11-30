@@ -473,9 +473,10 @@ fn build_for_replica(
 ```
 
 The standard binary's registry still registers `OidcFrontend::build`, which
-creates an in-memory store. There is no TOML database selector. Frontend
-registry constructors are function pointers; a closure capturing a connection
-pool cannot be passed directly to `register_frontend`.
+creates an in-memory store. There is no TOML database selector. All three
+registry registration methods accept `Send + Sync + 'static` capturing closures,
+including closures that clone a SeaORM `DatabaseConnection`. Function items
+remain compatible and the last registration of a type wins.
 
 Implement the asynchronous atomic store operation:
 
@@ -516,3 +517,65 @@ safe across replicas. See [replica deployment](upgrading.md#replica-deployment-a
   pipeline only sees internal attribute names.
 - **Inject outbound HTTP** via `bx.http_client`; don't reach for a global
   client. This keeps the protocol logic testable.
+
+
+## Shared OIDC storage and policy context
+
+`OidcFrontend::build_with_stores` accepts `Arc<dyn ClientStore>`,
+`Arc<dyn TokenUseStore>`, and `Arc<dyn ReplayStore>` in that order. For example,
+a registry extension can capture initialized application services:
+
+```rust
+registry.register_frontend("oidc", move |bx| {
+    OidcFrontend::build_with_stores(
+        bx, clients.clone(), token_uses.clone(), dpop_replays.clone(),
+    )
+});
+```
+
+This constructor uses the injected client store directly; it does not import
+`clients` or `clients_file`. Authorization and issuance look up current
+registrations, so updates become visible without restarting. Changes to a
+registration during a login invalidate its saved registration binding. The
+current `ClientStore::get` contract returns `Option<Client>`: a database adapter
+must return `None` on lookup failure, never stale permissive data. Dynamic
+administration should perform and report writes through its own fallible
+transaction API (`ClientStore::put` has no error return). Tunnelbana's ordinary
+OP does not write client registrations.
+
+A PostgreSQL replay implementation must use a unique key and atomic insertion
+(or conditional upsert for an expired record), returning exactly one successful
+consumer across replicas. Use database time for expiry, retain records for the
+entire supplied TTL, and never evict live records. Return an error on storage
+failure. Namespace stores by deployment and purpose; all replicas of one OP
+must share the namespace, signing keys and sealing secrets. DPoP must also be
+enabled in frontend configuration. Default client, token-use and DPoP stores
+are single-process only. These APIs do not include a PostgreSQL/SeaORM adapter;
+the downstream application supplies its schema, transactions and migrations.
+
+`ProxyBuilder`, `Proxy` and `ServerBuilder` also expose
+`with_local_completion_store(Arc<dyn ReplayStore>)`. Its records arbitrate
+backendless authentication completion across replicas. The supplied TTL covers
+the entire flow-cookie lifetime; a non-expiring cookie requires indefinite
+retention. Store failure rejects completion before a deferred session commit.
+
+Microservices read `ctx.oidc_authorization()` for an owned, read-only snapshot
+of validated policy inputs. It contains issuer, registered client ID/name,
+requested and registered scopes, effective response mode/type, prompt, max_age,
+fresh-authentication requirement, subject type and a registration fingerprint.
+`registered_scopes = None` preserves the provider's unrestricted-registration
+semantics. Requested scopes are requests, not granted consent. No secrets,
+raw claims or arbitrary request extras are included. Display names still need
+normal HTML escaping.
+
+For group policy, compare `requested_scopes` against the authenticated account's
+allowed scopes and reject disallowed requests. Key consent grants by issuer,
+client ID, registration fingerprint and authenticated account, recording the
+approved scopes. Call `ctx.require_consent_interaction()?` before showing a
+consent page. A response-pipeline suspension is also automatically rejected
+with `consent_required` for `prompt=none`. Store the pending authenticated
+response in the service's own state namespace, then return `ResumeResponse`
+from the consent callback. The typed snapshot survives encrypted-state
+round trips and is available in both pipeline directions and the callback.
+The frontend revalidates the current registration before issuance. Old flow
+cookies created before this API have no snapshot; restart those flows.

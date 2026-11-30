@@ -181,11 +181,11 @@ container use `docker kill --signal=HUP <container>`; for Compose use
 `docker compose kill --signal=HUP <service>`. Substitute the actual name without
 angle brackets. The image's exec-form entrypoint delivers HUP to tunnelbana.
 
-Each delivered SIGHUP reads both files again. Successful loading atomically
-replaces the complete certificate/key identity across all workers. New full TLS
-handshakes receive the new certificate; existing connections and ordinary TLS
-session resumption are unaffected. A failed reload logs an error and retains
-the last successfully loaded identity. Fix the files and send another HUP to
+Each delivered SIGHUP reads the configured TLS files again. Successful loading
+atomically replaces server identity and client trust across all workers. New
+handshakes receive the new configuration; existing connections retain their
+authenticated identity. Resumption state is reset on reload. A failed reload
+logs an error and retains the last successfully loaded configuration. Fix the files and send another HUP to
 retry. Rapid signals can be coalesced by the OS, so a renewal hook should signal
 once after publishing the pair. Log messages report successful reloads and
 failures without certificate or key contents.
@@ -202,7 +202,7 @@ HUP does **not** reload `proxy.toml`, TLS paths, protocol signing keys, plugins,
 cookie secrets or the landing page. Those changes require a restart. In HTTP
 mode HUP is logged and ignored. SIGTERM retains Actix's graceful shutdown
 behavior. Non-Unix systems support HTTPS but require a restart for renewal.
-This feature does not provision certificates, configure mTLS or select multiple
+This feature does not provision certificates or select multiple
 identities through SNI.
 
 #### Runnable local HTTPS and HUP example
@@ -285,6 +285,46 @@ wait "$tls_demo_pid"
 The generated files and logs remain in `$tls_demo_dir` for inspection. For plain
 HTTP, omit the entire `[tls]` table in your configuration and use an `http://`
 health URL; HUP is then a logged no-op.
+
+#### Verified client certificates
+
+Configure trusted client CAs to enable mutual TLS:
+
+```toml
+[tls.client_auth]
+ca_paths = ["../keys/client-ca.pem"]
+required = true
+crl_paths = ["../keys/client-ca.crl.pem"]
+```
+
+Each CA file is a PEM bundle. Set `required = false` for optional client
+certificates: ordinary browsers remain usable, while any supplied certificate
+must validate. Omit `client_auth` for server-only TLS. Missing a required
+certificate, an untrusted issuer, expired certificate or invalid signature
+fails at the TLS handshake before any handler runs.
+
+`crl_paths` is optional. When configured, rustls checks the chain against the
+loaded PEM CRLs, rejects unknown revocation status and enforces CRL expiration.
+Without CRLs, no revocation check is performed. Operators supply and refresh
+CRLs and send SIGHUP; OCSP and online CRL fetching are not implemented.
+
+Actix handlers access
+`request.conn_data::<tunnelbana_core::context::VerifiedPeerCertificate>()`.
+Plugins access `ctx.verified_peer_certificate`. Both contain the verified,
+leaf-first DER chain; parse the leaf's SubjectPublicKeyInfo and hash it to bind
+a certificate key to an application account. Certificate authentication alone
+does not authorize an account. Certificate data is never read from HTTP headers
+or flow cookies, and no trusted-proxy certificate forwarding is supported.
+On an HTTP listener, these values are absent regardless of supplied headers.
+
+SIGHUP loads server certificates, private key, client CAs and CRLs as one
+candidate, publishing it only after every check succeeds. Each handshake holds
+one complete snapshot. Failed reloads retain the old configuration; successful
+reloads do not share TLS resumption state with the old trust policy. Existing
+connections remain open under their original policy. To immediately revoke
+existing connections, restart the listener. File paths and required/optional
+mode are fixed at startup; changing those settings requires restart. Rust
+`TlsConfig` struct literals now need `client_auth: None` to preserve old behavior.
 
 #### Container health checks with direct TLS
 

@@ -20,7 +20,9 @@ ServerBuilder::new()
 ```
 
 Built-ins register first, configured Python second, and application extensions
-last, preserving the registry's last-registration-wins rule. HTTP route order
+last. Frontend and backend constructors may capture shared state, just like
+microservices (see [shared OIDC storage](writing-a-plugin.md#shared-oidc-storage-and-policy-context)).
+Registering a type again replaces its constructor, preserving the registry's last-registration-wins rule. HTTP route order
 is reserved `/`, `/assets/tunnelbana.png`, and `/health` routes; application
 routes; then the proxy fallback. Omit `initialize_tracing()` if the application
 already owns the global subscriber. Bind precedence is the explicit builder

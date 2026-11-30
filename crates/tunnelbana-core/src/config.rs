@@ -122,6 +122,23 @@ pub struct TlsConfig {
     pub cert_path: String,
     /// PEM unencrypted PKCS#1, PKCS#8, or SEC1 private key.
     pub key_path: String,
+    /// Client authentication policy; absent preserves server-only TLS.
+    #[serde(default)]
+    pub client_auth: Option<ClientAuthConfig>,
+}
+
+/// Trust material is loaded atomically with the server identity on SIGHUP.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientAuthConfig {
+    /// Nonempty PEM trust bundles, resolved relative to the main config.
+    pub ca_paths: Vec<String>,
+    /// If false, certificates are optional but verified whenever supplied.
+    #[serde(default)]
+    pub required: bool,
+    /// PEM CRLs. With CRLs configured, unknown revocation status fails closed.
+    #[serde(default)]
+    pub crl_paths: Vec<String>,
 }
 
 /// A named XML-signature identity for generated SAML metadata.

@@ -51,6 +51,7 @@ pub struct ProxyBuilder {
     registry: Registry,
     attribute_mapper: Arc<crate::attributes::AttributeMapper>,
     http_client: Arc<dyn crate::http::HttpClient>,
+    completion_store: Option<Arc<dyn grindvakt::ReplayStore>>,
 }
 
 impl ProxyBuilder {
@@ -69,7 +70,15 @@ impl ProxyBuilder {
             registry,
             attribute_mapper,
             http_client,
+            completion_store: None,
         }
+    }
+
+    /// Share atomic completion decisions across replicas. Store errors reject
+    /// completion; live records must never be evicted to admit new entries.
+    pub fn with_local_completion_store(mut self, store: Arc<dyn grindvakt::ReplayStore>) -> Self {
+        self.completion_store = Some(store);
+        self
     }
 
     /// Instantiate configured modules in declaration order and build the proxy.
@@ -115,7 +124,9 @@ impl ProxyBuilder {
             .with_same_site(config.cookie_same_site)
             .with_ttl_seconds(ttl)
             .with_previous_secrets(&config.previous_state_encryption_keys);
-        Ok(Proxy::new(frontends, backends, microservices, sealer))
+        let mut proxy = Proxy::new(frontends, backends, microservices, sealer);
+        proxy.completion_store = self.completion_store;
+        Ok(proxy)
     }
 }
 
@@ -131,6 +142,7 @@ pub struct Proxy {
     default_backend: Option<String>,
     /// Process-local replay protection for backendless completion markers.
     local_completions: crate::cache::TtlCache<()>,
+    completion_store: Option<Arc<dyn grindvakt::ReplayStore>>,
     /// Matches the encrypted flow cookie lifetime so an old cookie cannot
     /// become replayable while it is still accepted.
     local_completion_ttl: u64,
@@ -190,8 +202,15 @@ impl Proxy {
             sealer,
             default_backend,
             local_completions: crate::cache::TtlCache::new(local_completion_ttl),
+            completion_store: None,
             local_completion_ttl,
         }
+    }
+
+    /// Replace the single-process completion cache with shared atomic storage.
+    pub fn with_local_completion_store(mut self, store: Arc<dyn grindvakt::ReplayStore>) -> Self {
+        self.completion_store = Some(store);
+        self
     }
 
     pub fn sealer(&self) -> &StateSealer {
@@ -201,9 +220,20 @@ impl Proxy {
     /// Run the full request flow and return a response (with the state cookie
     /// attached).
     pub async fn run(&self, request: HttpRequestData) -> Response {
+        self.run_with_peer_certificate(request, None).await
+    }
+
+    /// Transport adapters supply only certificates verified during TLS. HTTP
+    /// headers and state cookies must never populate this extension.
+    pub async fn run_with_peer_certificate(
+        &self,
+        request: HttpRequestData,
+        peer: Option<crate::context::VerifiedPeerCertificate>,
+    ) -> Response {
         let cookie_value = request.cookies.get(self.sealer.cookie_name()).cloned();
         let state = self.sealer.unseal(cookie_value.as_deref());
         let mut ctx = Context::new(request, state);
+        ctx.verified_peer_certificate = peer;
 
         let result = self.dispatch(&mut ctx).await;
 
@@ -381,12 +411,23 @@ impl Proxy {
         // Cookie deletion alone cannot prevent replay of a captured
         // pre-completion cookie. Atomically retain every accepted marker for
         // the flow-cookie lifetime.
-        if !self.local_completions.put_if_absent_bounded(
-            marker.id,
-            (),
-            self.local_completion_ttl,
-            MAX_LOCAL_COMPLETION_MARKERS,
-        ) {
+        let accepted = if let Some(store) = &self.completion_store {
+            store
+                .record(
+                    &format!("local-completion:{}", marker.id),
+                    self.local_completion_ttl,
+                )
+                .await
+                .unwrap_or(false)
+        } else {
+            self.local_completions.put_if_absent_bounded(
+                marker.id,
+                (),
+                self.local_completion_ttl,
+                MAX_LOCAL_COMPLETION_MARKERS,
+            )
+        };
+        if !accepted {
             return Err(Error::State(
                 "local authentication completion was already consumed or replay protection is unavailable".into(),
             ));
@@ -423,7 +464,21 @@ impl Proxy {
             .get(module)
             .ok_or_else(|| Error::UnknownModule(module.to_string()))?;
 
-        match frontend.handle_endpoint(ctx, route_id).await? {
+        let previous_context = ctx
+            .state
+            .take_value(STATE_KEY_BASE, "oidc_authorization_v1");
+        let action = frontend.handle_endpoint(ctx, route_id).await;
+        // Metadata and token endpoints must not erase a browser's pending flow.
+        // A newly started authorization replaces it, including non-OIDC flows.
+        if !matches!(&action, Ok(FrontendAction::StartAuth { .. }))
+            && ctx.oidc_authorization().is_none()
+        {
+            if let Some(previous) = previous_context {
+                ctx.state
+                    .set_value(STATE_KEY_BASE, "oidc_authorization_v1", previous);
+            }
+        }
+        match action? {
             FrontendAction::Respond(r) => Ok(r),
             FrontendAction::StartAuth {
                 request,
@@ -701,6 +756,7 @@ impl Proxy {
                     ));
                 }
                 MicroServiceResponseAction::Respond(http) => {
+                    ctx.require_consent_interaction()?;
                     return Ok(ResponsePipelineAction::Respond(http));
                 }
             }
@@ -1888,6 +1944,58 @@ mod tests {
             .await;
         assert_eq!(stale_completion.status, 400);
         assert_eq!(stale_completion.body, b"authentication-failed");
+    }
+
+    #[tokio::test]
+    async fn shared_completion_store_arbitrates_replicas_and_fails_closed() {
+        struct Store(crate::cache::TtlCache<()>);
+        #[async_trait::async_trait]
+        impl grindvakt::ReplayStore for Store {
+            async fn record(&self, id: &str, ttl: u64) -> std::result::Result<bool, String> {
+                Ok(self.0.put_if_absent(id, (), ttl))
+            }
+        }
+        struct Failed;
+        #[async_trait::async_trait]
+        impl grindvakt::ReplayStore for Failed {
+            async fn record(&self, _: &str, _: u64) -> std::result::Result<bool, String> {
+                Err("private database diagnostics".into())
+            }
+        }
+        let make = |store: Arc<dyn grindvakt::ReplayStore>| {
+            Proxy::new(
+                vec![Box::new(LocalFrontend)],
+                vec![],
+                vec![Box::new(LocalAuthenticator {
+                    name: "owner",
+                    interactive: true,
+                    calls: Default::default(),
+                })],
+                StateSealer::new("a-32-byte-or-longer-test-secret!!", "TB_STATE")
+                    .with_secure(false),
+            )
+            .with_local_completion_store(store)
+        };
+        let store = Arc::new(Store(crate::cache::TtlCache::new(3600)));
+        let a = make(store.clone());
+        let b = make(store);
+        let chooser = a
+            .run(HttpRequestData {
+                path: "login".into(),
+                ..Default::default()
+            })
+            .await;
+        let cookie = response_cookie(&chooser, "TB_STATE");
+        let (one, two) = tokio::join!(
+            a.run(request_with_cookie("owner/complete", "TB_STATE", &cookie)),
+            b.run(request_with_cookie("owner/complete", "TB_STATE", &cookie))
+        );
+        assert_ne!(one.status == 400, two.status == 400);
+        let failed = make(Arc::new(Failed))
+            .run(request_with_cookie("owner/complete", "TB_STATE", &cookie))
+            .await;
+        assert_eq!(failed.status, 400);
+        assert!(!String::from_utf8_lossy(&failed.body).contains("private database"));
     }
 
     #[tokio::test]

@@ -55,7 +55,11 @@ accepted — supersede with a new record rather than editing history.
 | [0054](0054-state-cookie-deflate-compression.md) | Deflate compression inside the sealed state cookie | Accepted |
 | [0055](0055-eduid-scim-attributes-python-adapter.md) | eduID SCIM response enrichment through embedded Python | Accepted |
 | [0056](0056-eduid-mfa-stepup.md) | Native SAML response suspension for eduID MFA step-up | Accepted |
-| [0057](0057-inbound-tls-reload.md) | Optional inbound TLS with SIGHUP renewal | Accepted |
+| [0057](0057-inbound-tls-reload.md) | Optional inbound TLS with SIGHUP renewal | Superseded in part by [0064](0064-verified-client-certificates-and-tls-reload.md) |
 | [0058](0058-grindvakt-081-subject-compatibility.md) | Grindvakt 0.8.1 and OIDC subject compatibility | Accepted |
 | [0059](0059-sverigeid-federation-profile.md) | SverigeID authentication and signature approval through Sweden Connect | Accepted |
-| [0060](0060-reusable-runtime-local-authentication.md) | Reusable runtime and backendless local authentication | Accepted |
+| [0060](0060-reusable-runtime-local-authentication.md) | Reusable runtime and backendless local authentication | Superseded in part by [0062](0062-injectable-oidc-and-completion-stores.md) |
+| [0061](0061-capturing-plugin-constructors.md) | Capturing frontend and backend constructors | Accepted |
+| [0062](0062-injectable-oidc-and-completion-stores.md) | Injectable OIDC and local completion stores | Accepted |
+| [0063](0063-typed-oidc-authorization-context.md) | Typed OIDC authorization context for policy and consent | Accepted |
+| [0064](0064-verified-client-certificates-and-tls-reload.md) | Verified client certificates and atomic TLS configuration reload | Accepted |

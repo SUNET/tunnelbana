@@ -688,3 +688,89 @@ async fn client_loaded_from_clients_file_can_authorize() {
 fn urlenc(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+#[tokio::test]
+async fn typed_context_survives_consent_callback_and_passive_consent_never_renders() {
+    use tunnelbana_core::plugin::{MicroServiceAction, MicroServiceResponseAction};
+    struct Consent(Arc<Mutex<Vec<tunnelbana_core::context::OidcAuthorizationContext>>>);
+    #[async_trait]
+    impl MicroService for Consent {
+        fn name(&self) -> &str {
+            "consent"
+        }
+        fn register_endpoints(&self) -> Vec<Route> {
+            vec![Route::exact("consent/accept", "accept")]
+        }
+        async fn process_request(
+            &self,
+            ctx: &mut Context,
+            data: InternalData,
+        ) -> Result<InternalData> {
+            let view = ctx.oidc_authorization().unwrap();
+            assert_eq!(view.client_id, "rp-1");
+            assert_eq!(view.requested_scopes, vec!["openid"]);
+            self.0.lock().unwrap().push(view);
+            Ok(data)
+        }
+        async fn process_response_action(
+            &self,
+            ctx: &mut Context,
+            data: InternalData,
+        ) -> Result<MicroServiceResponseAction> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.oidc_authorization().unwrap());
+            ctx.state
+                .set_value("consent", "identity", serde_json::to_value(data)?);
+            // Deliberately omit the voluntary require_consent_interaction call:
+            // the orchestrator itself must prevent this HTML in passive flows.
+            Ok(MicroServiceResponseAction::Respond(Response::text(
+                200,
+                "Consent form",
+            )))
+        }
+        async fn handle_endpoint(&self, ctx: &mut Context, _: &str) -> Result<MicroServiceAction> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.oidc_authorization().unwrap());
+            let response =
+                serde_json::from_value(ctx.state.take_value("consent", "identity").unwrap())?;
+            Ok(MicroServiceAction::ResumeResponse { response })
+        }
+    }
+    for passive in [false, true] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let proxy = Proxy::new(
+            vec![build_frontend(attribute_mapper())],
+            vec![Box::new(MockBackend {
+                name: "Login".into(),
+            })],
+            vec![Box::new(Consent(seen.clone()))],
+            StateSealer::new("test-secret", "TB_STATE"),
+        );
+        let challenge = pkce::s256_challenge("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG");
+        let start = proxy.run(req(&format!("OIDC/authorization?client_id=rp-1&response_type=code&redirect_uri={}&scope=openid&state=state&code_challenge={challenge}&code_challenge_method=S256{}",
+            urlenc("https://rp.example.com/cb"), if passive {"&prompt=none"} else {""}),"GET",None)).await;
+        let response = proxy
+            .run(req("Login/callback", "GET", Some(&set_cookie(&start))))
+            .await;
+        if passive {
+            assert_eq!(
+                query_param(&location(&response), "error").as_deref(),
+                Some("consent_required")
+            );
+            assert_ne!(response.body, b"Consent form");
+        } else {
+            assert_eq!(response.body, b"Consent form");
+            let done = proxy
+                .run(req("consent/accept", "POST", Some(&set_cookie(&response))))
+                .await;
+            assert!(query_param(&location(&done), "code").is_some());
+            assert_eq!(seen.lock().unwrap().len(), 3);
+        }
+        let views = seen.lock().unwrap();
+        assert!(views.iter().all(|v| v == &views[0]));
+    }
+}
