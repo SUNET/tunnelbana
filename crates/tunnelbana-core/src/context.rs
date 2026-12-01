@@ -80,6 +80,8 @@ pub struct Context {
 
     /// The parsed inbound HTTP request.
     pub request: HttpRequestData,
+    /// Verified transport identity for this connection only; never persisted.
+    pub verified_peer_certificate: Option<VerifiedPeerCertificate>,
     /// The name of the backend selected to handle this flow.
     pub target_backend: Option<String>,
     /// The name of the frontend that originated this flow.
@@ -103,6 +105,7 @@ impl Context {
     pub fn new(request: HttpRequestData, state: State) -> Self {
         Self {
             verified_oidc: None,
+            verified_peer_certificate: None,
             request,
             target_backend: None,
             target_frontend: None,
@@ -163,6 +166,22 @@ impl Context {
         self.decorate(KEY_INTERACTION_REQUIRED, Value::Bool(true));
     }
 
+    /// Consent services call this before showing UI. Passive authorization
+    /// fails with a protocol consent error; active requests may suspend.
+    pub fn require_consent_interaction(&mut self) -> crate::error::Result<()> {
+        if self
+            .oidc_authorization()
+            .is_some_and(|c| c.prompt.iter().any(|p| p == "none"))
+        {
+            self.decorate("consent_required", Value::Bool(true));
+            self.state.delete = true;
+            return Err(crate::error::Error::Authn(
+                "consent requires interaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the current authentication failure specifically requires UI.
     pub fn interaction_required(&self) -> bool {
         self.decoration(KEY_INTERACTION_REQUIRED)
@@ -188,4 +207,58 @@ pub struct VerifiedOidc {
     pub userinfo: Value,
     pub subject: String,
     pub approval: bool,
+}
+
+/// Validated OIDC policy input. Registration fields come from the client store;
+/// request fields express requested behavior, never a consent grant. Key grants
+/// by issuer, client_id, registration_id and the authenticated account.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct OidcAuthorizationContext {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_name: Option<String>,
+    pub requested_scopes: Vec<String>,
+    pub registered_scopes: Option<Vec<String>>,
+    pub response_type: String,
+    pub response_mode: String,
+    pub prompt: Vec<String>,
+    pub max_age: Option<u64>,
+    pub fresh_authentication_required: bool,
+    pub subject_type: String,
+    pub registration_id: String,
+}
+
+impl Context {
+    /// Read the validated snapshot, retained in authenticated flow state across
+    /// request, response and interactive callbacks. Mutating this owned view
+    /// does not change the authorization flow.
+    pub fn oidc_authorization(&self) -> Option<OidcAuthorizationContext> {
+        serde_json::from_value(
+            self.state
+                .get_value(STATE_KEY_BASE, "oidc_authorization_v1")?
+                .clone(),
+        )
+        .ok()
+    }
+
+    /// Publish only after protocol and registration validation. This is a
+    /// trusted frontend API, not an interface for HTTP request parameters.
+    pub fn set_oidc_authorization(
+        &mut self,
+        context: &OidcAuthorizationContext,
+    ) -> crate::error::Result<()> {
+        self.state.set_value(
+            STATE_KEY_BASE,
+            "oidc_authorization_v1",
+            serde_json::to_value(context)?,
+        );
+        Ok(())
+    }
+}
+
+/// Leaf-first DER chain authenticated by the configured TLS client verifier.
+/// The application may parse the leaf's SPKI and hash it to bind an account.
+#[derive(Debug, Clone)]
+pub struct VerifiedPeerCertificate {
+    pub chain: Vec<Vec<u8>>,
 }

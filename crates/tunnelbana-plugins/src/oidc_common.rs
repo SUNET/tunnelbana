@@ -289,6 +289,92 @@ pub(crate) fn backend_authorization_error(
     OAuthError::new(code, description).with_state(req.state.clone())
 }
 
+/// Publish only allowlisted validated policy inputs; never copy request extras.
+pub(crate) fn publish_authorization_context(
+    ctx: &mut Context,
+    issuer: &str,
+    req: &AuthorizationRequest,
+    client: &Client,
+    fresh: bool,
+) -> Result<()> {
+    ctx.set_oidc_authorization(&tunnelbana_core::context::OidcAuthorizationContext {
+        issuer: issuer.into(),
+        client_id: client.client_id.clone(),
+        client_name: client.client_name.clone(),
+        requested_scopes: req.scope.split_whitespace().map(str::to_owned).collect(),
+        registered_scopes: client
+            .scope
+            .as_ref()
+            .map(|s| s.split_whitespace().map(str::to_owned).collect()),
+        response_type: req.response_type.clone(),
+        response_mode: req.response_mode.clone().unwrap_or_else(|| {
+            if req.use_fragment() {
+                "fragment"
+            } else {
+                "query"
+            }
+            .into()
+        }),
+        prompt: req
+            .prompt
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
+        max_age: req.extra.get("max_age").and_then(|s| s.parse().ok()),
+        fresh_authentication_required: fresh,
+        subject_type: client.subject_type.clone(),
+        registration_id: client.registration_fingerprint()?,
+    })
+}
+
+/// Grindvakt's error enum does not yet include consent_required. Keep this
+/// narrowly scoped adapter behind the same redirect revalidation boundary.
+pub(crate) async fn consent_error_response(
+    ctx: &Context,
+    provider: &Provider,
+    req: &AuthorizationRequest,
+) -> Option<Response> {
+    if ctx
+        .decoration("consent_required")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+        || !req.has_prompt("none")
+    {
+        return None;
+    }
+    if provider.validate_authorization_request(req).await.is_err() {
+        return Some(
+            OAuthError::new(
+                OAuthErrorCode::InvalidClient,
+                "authorization is no longer valid",
+            )
+            .to_response(),
+        );
+    }
+    let mut url = match url::Url::parse(&req.redirect_uri) {
+        Ok(url) => url,
+        Err(_) => return Some(OAuthError::invalid_request("invalid redirect URI").to_response()),
+    };
+    let mut fields = url::form_urlencoded::Serializer::new(String::new());
+    fields.append_pair("error", "consent_required");
+    if let Some(state) = &req.state {
+        fields.append_pair("state", state);
+    }
+    let fields = fields.finish();
+    if req.use_fragment() {
+        url.set_fragment(Some(&fields));
+    } else {
+        let query = url
+            .query()
+            .map(|q| format!("{q}&{fields}"))
+            .unwrap_or(fields);
+        url.set_query(Some(&query));
+    }
+    Some(Response::redirect(url.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

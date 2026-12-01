@@ -4636,7 +4636,10 @@ dependencies = [
 name = "tunnelbana"
 version = "0.6.0"
 dependencies = [
+ "actix-http",
  "actix-rt",
+ "actix-server",
+ "actix-service",
  "actix-web",
  "anyhow",
  "async-trait",

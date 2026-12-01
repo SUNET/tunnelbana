@@ -101,6 +101,15 @@ impl DpopSettings {
         secret: &str,
         instance: &str,
     ) -> tunnelbana_core::error::Result<Option<DpopRuntime>> {
+        self.build_runtime_with_store(secret, instance, None)
+    }
+
+    pub(crate) fn build_runtime_with_store(
+        &self,
+        secret: &str,
+        instance: &str,
+        store: Option<Arc<dyn ReplayStore>>,
+    ) -> tunnelbana_core::error::Result<Option<DpopRuntime>> {
         if !self.enabled {
             return Ok(None);
         }
@@ -132,11 +141,12 @@ impl DpopSettings {
         tracing::info!(
             require_nonce = self.require_nonce,
             proof_max_age_secs = self.proof_max_age_secs,
-            "DPoP enabled: replay protection is per-process; use a shared ReplayStore when running multiple replicas"
+            application_store = store.is_some(),
+            "DPoP enabled; the default replay store is single-process only"
         );
         Ok(Some(DpopRuntime {
             config,
-            store: Arc::new(CacheReplayStore::new(ttl)),
+            store: store.unwrap_or_else(|| Arc::new(CacheReplayStore::new(ttl))),
         }))
     }
 }

@@ -93,6 +93,27 @@ impl OidcFrontend {
         bx: &BuildContext,
         token_use_store: Arc<dyn TokenUseStore>,
     ) -> Result<Box<dyn Frontend>> {
+        Self::build_stores(bx, None, token_use_store, None)
+    }
+
+    /// Use live application stores. Client lookup happens on every protocol
+    /// operation. Shared replay stores must atomically insert and retain live
+    /// records, failing closed on errors. No configured clients are imported.
+    pub fn build_with_stores(
+        bx: &BuildContext,
+        clients: Arc<dyn tunnelbana_oidc::ClientStore>,
+        token_use_store: Arc<dyn TokenUseStore>,
+        replay_store: Arc<dyn tunnelbana_oidc::ReplayStore>,
+    ) -> Result<Box<dyn Frontend>> {
+        Self::build_stores(bx, Some(clients), token_use_store, Some(replay_store))
+    }
+
+    fn build_stores(
+        bx: &BuildContext,
+        clients: Option<Arc<dyn tunnelbana_oidc::ClientStore>>,
+        token_use_store: Arc<dyn TokenUseStore>,
+        replay_store: Option<Arc<dyn tunnelbana_oidc::ReplayStore>>,
+    ) -> Result<Box<dyn Frontend>> {
         let cfg: OidcFrontendConfig = bx.parse_config()?;
         crate::oidc_common::validate_authenticating_authority_mapping(
             &bx.attribute_mapper,
@@ -109,7 +130,9 @@ impl OidcFrontend {
             cfg.signing_key_id.as_deref(),
         )?;
 
-        let dpop = cfg.dpop.build_runtime(&bx.secret, &bx.name)?;
+        let dpop = cfg
+            .dpop
+            .build_runtime_with_store(&bx.secret, &bx.name, replay_store)?;
 
         let mut metadata = ProviderMetadata::new(issuer.clone(), &module_base);
         // Advertise the signing alg actually in use.
@@ -124,9 +147,12 @@ impl OidcFrontend {
             metadata.extra.insert(k, v);
         }
 
-        let client_list =
-            crate::client_loader::load_clients(cfg.clients, cfg.clients_file.as_deref())?;
-        let clients = Arc::new(InMemoryClientStore::with_clients(client_list));
+        let clients = match clients {
+            Some(store) => store,
+            None => Arc::new(InMemoryClientStore::with_clients(
+                crate::client_loader::load_clients(cfg.clients, cfg.clients_file.as_deref())?,
+            )),
+        };
         // Mix the frontend instance name into the sealing key material, so a
         // token sealed by one frontend cannot be opened by another frontend
         // sharing the same master secret.
@@ -290,6 +316,11 @@ impl Frontend for OidcFrontend {
         // A stored request may outlive its registration. Revalidate before
         // redirecting any backend error to the RP.
         if let Some(req) = self.load_authz_request(ctx) {
+            if let Some(response) =
+                crate::oidc_common::consent_error_response(ctx, &self.provider, &req).await
+            {
+                return Ok(response);
+            }
             let oerr = crate::oidc_common::backend_authorization_error(
                 &req,
                 error,
@@ -330,6 +361,13 @@ impl OidcFrontend {
         // Persist the request for the response path.
         self.store_authz_request(ctx, &req)?;
         crate::oidc_common::bind_authorization_client(ctx, &self.name, &client)?;
+        crate::oidc_common::publish_authorization_context(
+            ctx,
+            &self.issuer,
+            &req,
+            &client,
+            request.force_authn,
+        )?;
         if let Some(name) = client.client_name {
             request.requester_name = vec![name];
         }

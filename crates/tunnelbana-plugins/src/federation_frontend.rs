@@ -827,6 +827,13 @@ impl FederationFrontend {
         }
         self.store_authz_request(ctx, &req)?;
         crate::oidc_common::bind_authorization_client(ctx, &self.name, &client)?;
+        crate::oidc_common::publish_authorization_context(
+            ctx,
+            &self.issuer,
+            &req,
+            &client,
+            request.force_authn,
+        )?;
         if let Some(name) = client.client_name {
             request.requester_name = vec![name];
         }
@@ -1057,6 +1064,11 @@ impl Frontend for FederationFrontend {
     async fn handle_backend_error(&self, ctx: &mut Context, error: &Error) -> Result<Response> {
         tracing::warn!(frontend = %self.name, error = %error, "backend authentication failed");
         if let Some(req) = self.load_authz_request(ctx) {
+            if let Some(response) =
+                crate::oidc_common::consent_error_response(ctx, &self.provider, &req).await
+            {
+                return Ok(response);
+            }
             let oerr = crate::oidc_common::backend_authorization_error(
                 &req,
                 error,

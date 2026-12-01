@@ -51,6 +51,13 @@ fn mapper() -> Arc<AttributeMapper> {
 }
 
 fn build_frontend(require_nonce: bool) -> Box<dyn Frontend> {
+    build_frontend_with_replay(require_nonce, None)
+}
+
+fn build_frontend_with_replay(
+    require_nonce: bool,
+    replay: Option<Arc<dyn tunnelbana_oidc::ReplayStore>>,
+) -> Box<dyn Frontend> {
     let mut jwk = jose_rs::jwk::generate_ec("P-256").unwrap();
     jwk.alg = Some("ES256".into());
     let signing_jwk: serde_json::Value = serde_json::from_str(&jwk.to_json().unwrap()).unwrap();
@@ -79,7 +86,19 @@ fn build_frontend(require_nonce: bool) -> Box<dyn Frontend> {
         secret: "test-secret".to_string(),
         previous_secrets: Vec::new(),
     };
-    tunnelbana_plugins::oidc_frontend::OidcFrontend::build(&bx).unwrap()
+    match replay {
+        None => tunnelbana_plugins::oidc_frontend::OidcFrontend::build(&bx).unwrap(),
+        Some(replay) => {
+            let clients = serde_json::from_value(bx.config["clients"].clone()).unwrap();
+            tunnelbana_plugins::oidc_frontend::OidcFrontend::build_with_stores(
+                &bx,
+                Arc::new(tunnelbana_oidc::InMemoryClientStore::with_clients(clients)),
+                Arc::new(tunnelbana_oidc::provider::InMemoryTokenUseStore::new()),
+                replay,
+            )
+            .unwrap()
+        }
+    }
 }
 
 fn proxy(require_nonce: bool) -> Proxy {
@@ -454,4 +473,35 @@ async fn userinfo_rejects_proof_with_wrong_ath() {
     assert_eq!(r.status, 400);
     let err: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(err["error"], "invalid_dpop_proof");
+}
+
+#[tokio::test]
+async fn shared_dpop_store_rejects_replay_across_replicas_and_hides_failures() {
+    struct Failed;
+    #[async_trait]
+    impl tunnelbana_oidc::ReplayStore for Failed {
+        async fn record(&self, _: &str, _: u64) -> std::result::Result<bool, String> {
+            Err("private database diagnostics".into())
+        }
+    }
+    let store = Arc::new(tunnelbana_plugins::dpop::CacheReplayStore::new(300));
+    let make = |store: Arc<dyn tunnelbana_oidc::ReplayStore>| {
+        Proxy::new(
+            vec![build_frontend_with_replay(false, Some(store))],
+            vec![],
+            vec![],
+            StateSealer::new("test-secret", "TB_STATE"),
+        )
+    };
+    let a = make(store.clone());
+    let b = make(store);
+    let (proof, _) = make_proof("POST", TOKEN_URL, None);
+    let (one, two) = tokio::join!(
+        a.run(token_req(Some(&proof))),
+        b.run(token_req(Some(&proof)))
+    );
+    assert_ne!(one.status == 200, two.status == 200);
+    let failed = make(Arc::new(Failed)).run(token_req(Some(&proof))).await;
+    assert_ne!(failed.status, 200);
+    assert!(!String::from_utf8_lossy(&failed.body).contains("private database"));
 }

@@ -19,6 +19,10 @@ actix-web = { workspace = true, features = ["rustls-0_23"] }
 # actix-tls selects newer actix-rt releases with opt-in signal support;
 # actix-server's built-in shutdown handling requires that feature.
 actix-rt = { version = "2.15", default-features = false, features = ["signal"] }
+actix-server = "2"
+actix-service = "2"
+actix-http = { version = "3", features = ["http2"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
@@ -33,7 +37,6 @@ form_urlencoded.workspace = true
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile = "3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["signal"] }
