@@ -197,24 +197,122 @@ pub(crate) async fn reload_on_hup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn client_identity(dir: &Path) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+    /// Keep the issuer available for generating client certificates and CRLs.
+    fn client_ca(dir: &Path, name: &str) -> rcgen::Issuer<'static, rcgen::KeyPair> {
         use rcgen::*;
         let mut ca = CertificateParams::new(Vec::new()).unwrap();
+        ca.distinguished_name.push(DnType::CommonName, name);
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca.self_signed(&ca_key).unwrap();
         std::fs::write(dir.join("ca.pem"), ca_cert.pem()).unwrap();
-        let issuer = Issuer::new(ca, ca_key);
+        Issuer::new(ca, ca_key)
+    }
+
+    fn signed_client(
+        issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+        serial: u64,
+    ) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        use rcgen::*;
         let mut leaf = CertificateParams::new(Vec::new()).unwrap();
+        leaf.serial_number = Some(serial.into());
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let key = KeyPair::generate().unwrap();
-        let cert = leaf.signed_by(&key, &issuer).unwrap();
+        let cert = leaf.signed_by(&key, issuer).unwrap();
         (
             cert.der().clone(),
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
+    }
+
+    fn client_identity(dir: &Path) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        signed_client(&client_ca(dir, "client CA"), 1)
+    }
+
+    /// Generate current or expired CRLs without relying on external tools.
+    fn write_crl(
+        dir: &Path,
+        issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+        revoked: &[u64],
+        expired: bool,
+    ) {
+        use rcgen::*;
+        let crl = CertificateRevocationListParams {
+            this_update: date_time_ymd(2000, 1, 1),
+            next_update: date_time_ymd(if expired { 2001 } else { 4096 }, 1, 1),
+            crl_number: 1u64.into(),
+            issuing_distribution_point: None,
+            revoked_certs: revoked
+                .iter()
+                .map(|&serial| RevokedCertParams {
+                    serial_number: serial.into(),
+                    revocation_time: date_time_ymd(2000, 1, 1),
+                    reason_code: Some(RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                })
+                .collect(),
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(issuer)
+        .unwrap();
+        std::fs::write(dir.join("ca.crl.pem"), crl.pem().unwrap()).unwrap();
+    }
+
+    fn client_config(
+        root: Vec<u8>,
+        identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(root)).unwrap();
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots);
+        let client = match identity {
+            Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        Arc::new(client)
+    }
+
+    /// Read application data so TLS 1.3 tickets reach the client's shared cache.
+    async fn handshake_with_client(
+        server: Arc<ServerConfig>,
+        client: Arc<rustls::ClientConfig>,
+    ) -> io::Result<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>> {
+        let (a, b) = tokio::io::duplex(65536);
+        let accept = async {
+            let mut stream = tokio_rustls::TlsAcceptor::from(server).accept(a).await?;
+            stream.write_all(b"ok").await?;
+            stream.flush().await?;
+            Ok::<_, io::Error>(stream)
+        };
+        let connect = async {
+            let mut stream = tokio_rustls::TlsConnector::from(client)
+                .connect(
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    b,
+                )
+                .await?;
+            let mut response = [0; 2];
+            stream.read_exact(&mut response).await?;
+            assert_eq!(&response, b"ok");
+            Ok::<_, io::Error>(())
+        };
+        let (server, client) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(accept, connect)
+        })
+        .await
+        .expect("TLS handshake timed out");
+        let server = server?;
+        client?;
+        Ok(server)
     }
 
     async fn handshake(
@@ -222,31 +320,204 @@ mod tests {
         root: Vec<u8>,
         identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
     ) -> io::Result<Option<Vec<u8>>> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from(root)).unwrap();
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots);
-        let client = match identity {
-            Some((cert, key)) => builder.with_client_auth_cert(vec![cert], key).unwrap(),
-            None => builder.with_no_client_auth(),
-        };
-        let (a, b) = tokio::io::duplex(65536);
-        let (server, _) = tokio::join!(
-            tokio_rustls::TlsAcceptor::from(server).accept(a),
-            tokio_rustls::TlsConnector::from(Arc::new(client)).connect(
-                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                b
-            )
-        );
-        Ok(server?
+        Ok(handshake_with_client(
+            server,
+            client_config(root, identity, rustls::DEFAULT_VERSIONS),
+        )
+        .await?
+        .get_ref()
+        .1
+        .peer_certificates()
+        .map(|chain| chain[0].to_vec()))
+    }
+
+    /// Require the expected certificate failure, not an unrelated TLS error.
+    fn certificate_error(error: &io::Error) -> &rustls::CertificateError {
+        match error
             .get_ref()
-            .1
-            .peer_certificates()
-            .map(|chain| chain[0].to_vec()))
+            .and_then(|e| e.downcast_ref::<rustls::Error>())
+        {
+            Some(rustls::Error::InvalidCertificate(error)) => error,
+            _ => panic!("expected a certificate error, got {error:?}"),
+        }
+    }
+
+    fn client_auth_config(required: bool, crls: bool) -> TlsConfig {
+        let mut cfg = config();
+        cfg.client_auth = Some(tunnelbana_core::config::ClientAuthConfig {
+            ca_paths: vec!["ca.pem".into()],
+            required,
+            crl_paths: if crls {
+                vec!["ca.crl.pem".into()]
+            } else {
+                vec![]
+            },
+        });
+        cfg
+    }
+
+    /// Optional client authentication must enforce revocation too when a
+    /// certificate is presented. A second trusted CA has no corresponding CRL.
+    #[tokio::test]
+    async fn crls_accept_valid_clients_and_reject_revoked_expired_and_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_pair(dir.path());
+        let issuer = client_ca(dir.path(), "covered CA");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_issuer = client_ca(other_dir.path(), "uncovered CA");
+        let roots = std::fs::read_to_string(dir.path().join("ca.pem")).unwrap()
+            + &std::fs::read_to_string(other_dir.path().join("ca.pem")).unwrap();
+        std::fs::write(dir.path().join("ca.pem"), roots).unwrap();
+        let path = dir.path().join("proxy.toml");
+
+        for required in [true, false] {
+            // Prove the uncovered client otherwise has a trusted, valid chain.
+            let without_crls = Arc::new(
+                load_config(&client_auth_config(required, false), path.to_str().unwrap()).unwrap(),
+            );
+            handshake(
+                without_crls,
+                root.clone(),
+                Some(signed_client(&other_issuer, 1)),
+            )
+            .await
+            .unwrap();
+
+            write_crl(dir.path(), &issuer, &[2], false);
+            let cfg = client_auth_config(required, true);
+            let server = Arc::new(load_config(&cfg, path.to_str().unwrap()).unwrap());
+            let valid = signed_client(&issuer, 1);
+            let leaf = valid.0.to_vec();
+            assert_eq!(
+                handshake(server.clone(), root.clone(), Some(valid))
+                    .await
+                    .unwrap(),
+                Some(leaf)
+            );
+            let revoked = handshake(
+                server.clone(),
+                root.clone(),
+                Some(signed_client(&issuer, 2)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                certificate_error(&revoked),
+                &rustls::CertificateError::Revoked
+            );
+            let unknown = handshake(server, root.clone(), Some(signed_client(&other_issuer, 1)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                certificate_error(&unknown),
+                &rustls::CertificateError::UnknownRevocationStatus
+            );
+
+            write_crl(dir.path(), &issuer, &[], true);
+            let expired_server = Arc::new(load_config(&cfg, path.to_str().unwrap()).unwrap());
+            let expired = handshake(
+                expired_server,
+                root.clone(),
+                Some(signed_client(&issuer, 1)),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                certificate_error(&expired),
+                rustls::CertificateError::ExpiredRevocationListContext { .. }
+            ));
+        }
+    }
+
+    /// Invalid CRL PEM or DER must retain the working identity and revocation
+    /// policy, even when valid replacement server credentials are available.
+    #[tokio::test]
+    async fn malformed_crl_reload_preserves_identity_and_revocation_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_pair(dir.path());
+        let issuer = client_ca(dir.path(), "client CA");
+        write_crl(dir.path(), &issuer, &[2], false);
+        let path = dir.path().join("proxy.toml");
+        let tls =
+            ReloadableTls::new(&client_auth_config(true, true), path.to_str().unwrap()).unwrap();
+        let original = tls.current.read().unwrap().clone();
+        write_pair(dir.path());
+        for malformed in [
+            "not a CRL",
+            "-----BEGIN X509 CRL-----\n!!!\n-----END X509 CRL-----\n",
+            "-----BEGIN X509 CRL-----\nYWJj\n-----END X509 CRL-----\n",
+        ] {
+            std::fs::write(dir.path().join("ca.crl.pem"), malformed).unwrap();
+            assert!(tls.reload().await.is_err());
+            let current = tls.current.read().unwrap().clone();
+            assert!(Arc::ptr_eq(&original, &current));
+            handshake(
+                current.clone(),
+                root.clone(),
+                Some(signed_client(&issuer, 1)),
+            )
+            .await
+            .unwrap();
+            let revoked = handshake(current, root.clone(), Some(signed_client(&issuer, 2)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                certificate_error(&revoked),
+                &rustls::CertificateError::Revoked
+            );
+        }
+    }
+
+    /// Use the same client configuration throughout so cached authenticated
+    /// sessions are offered both before and after replacing the trusted CA.
+    async fn assert_trust_reload_rejects_cached_session(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = write_pair(dir.path());
+        let identity = client_identity(dir.path());
+        let leaf = identity.0.clone();
+        let client = client_config(root.clone(), Some(identity), &[version]);
+        let path = dir.path().join("proxy.toml");
+        let tls =
+            ReloadableTls::new(&client_auth_config(true, false), path.to_str().unwrap()).unwrap();
+        let before = tls.current.read().unwrap().clone();
+        for expected in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+            let stream = handshake_with_client(before.clone(), client.clone())
+                .await
+                .unwrap();
+            let connection = stream.get_ref().1;
+            assert_eq!(connection.protocol_version(), Some(version.version));
+            assert_eq!(connection.handshake_kind(), Some(expected));
+            assert_eq!(
+                connection.peer_certificates().unwrap(),
+                std::slice::from_ref(&leaf)
+            );
+        }
+
+        // Only the client CA changes; server identity and client trust remain
+        // identical, so rejection cannot be caused by server validation.
+        let replacement = client_identity(dir.path());
+        tls.reload().await.unwrap();
+        let after = tls.current.read().unwrap().clone();
+        assert!(handshake_with_client(after.clone(), client).await.is_err());
+        let new_client = client_config(root, Some(replacement), &[version]);
+        let stream = handshake_with_client(after, new_client).await.unwrap();
+        assert_eq!(stream.get_ref().1.protocol_version(), Some(version.version));
+        assert_eq!(
+            stream.get_ref().1.handshake_kind(),
+            Some(rustls::HandshakeKind::Full)
+        );
+    }
+
+    #[tokio::test]
+    async fn tls12_trust_reload_rejects_cached_session() {
+        assert_trust_reload_rejects_cached_session(&rustls::version::TLS12).await;
+    }
+
+    #[tokio::test]
+    async fn tls13_trust_reload_rejects_cached_session() {
+        assert_trust_reload_rejects_cached_session(&rustls::version::TLS13).await;
     }
 
     #[tokio::test]

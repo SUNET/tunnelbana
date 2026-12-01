@@ -343,6 +343,46 @@ healthcheck:
   retries: 3
 ```
 
+With `[tls.client_auth] required = true`, `/health` also requires a trusted
+client certificate. The image's default health check and the override above
+do not supply client credentials. Override the health check and mount a client
+certificate chain and its private key, as well as the CA bundle used to verify
+the server:
+
+```yaml
+services:
+  tunnelbana:
+    volumes:
+      - ./healthcheck/server-ca.pem:/run/healthcheck/server-ca.pem:ro
+      - ./healthcheck/client-chain.pem:/run/healthcheck/client-chain.pem:ro
+      - ./healthcheck/client-key.pem:/run/healthcheck/client-key.pem:ro
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - -fsS
+        - --resolve
+        - proxy.example.com:8080:127.0.0.1
+        - --cacert
+        - /run/healthcheck/server-ca.pem
+        - --cert
+        - /run/healthcheck/client-chain.pem
+        - --key
+        - /run/healthcheck/client-key.pem
+        - https://proxy.example.com:8080/health
+      interval: 30s
+      timeout: 3s
+      retries: 3
+```
+
+Merge these mounts and the health check into the existing service definition,
+adjusting the hostname and port to match the listener. The client certificate
+must be valid for client authentication and chain to a CA in
+`tls.client_auth.ca_paths`; when CRLs are configured, it must also pass those
+revocation checks. Mount an unencrypted private key readable by the container's
+runtime user, restrict its host permissions, and renew the health-check
+credentials before they expire.
+
 Use the configured listening port in both the URL and `--resolve`. Deployments
 that terminate TLS in Caddy continue to use the default HTTP health check.
 
