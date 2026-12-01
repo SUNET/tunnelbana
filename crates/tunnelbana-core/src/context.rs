@@ -174,6 +174,7 @@ impl Context {
             .is_some_and(|c| c.prompt.iter().any(|p| p == "none"))
         {
             self.decorate("consent_required", Value::Bool(true));
+            self.state.delete = true;
             return Err(crate::error::Error::Authn(
                 "consent requires interaction".into(),
             ));
