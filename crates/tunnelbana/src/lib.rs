@@ -498,7 +498,7 @@ mod tests {
     use tunnelbana_core::{Context, Error, Frontend, FrontendAction, InternalData, Result, Route};
 
     #[tokio::test]
-    async fn tls_routes_receive_transport_identity_and_ignore_certificate_headers() {
+    async fn tls_routes_receive_transport_identity_over_http1_and_http2() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = tempfile::tempdir().unwrap();
         let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -614,9 +614,43 @@ required = false
         .await
         .unwrap()
         .unwrap();
+        assert!(String::from_utf8_lossy(&response).ends_with("true:https"));
+
+        let root = reqwest::Certificate::from_pem(pair.cert.pem().as_bytes()).unwrap();
+        // Force h2 so protocol fallback cannot hide a connection-data regression.
+        let anonymous_h2 = reqwest::Client::builder()
+            .add_root_certificate(root.clone())
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let response = anonymous_h2
+            .get(format!("https://localhost:{}/peer", address.port()))
+            .header("X-Client-Cert", "forged")
+            .header("X-SSL-Client-Verify", "SUCCESS")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.text().await.unwrap(), "false:https");
+
+        // A verified TLS identity must reach every h2 stream on the connection.
+        let identity_pem = format!("{}{}", pair.cert.pem(), pair.signing_key.serialize_pem());
+        let authenticated_h2 = reqwest::Client::builder()
+            .add_root_certificate(root)
+            .identity(reqwest::Identity::from_pem(identity_pem.as_bytes()).unwrap())
+            .http2_prior_knowledge()
+            .build()
+            .unwrap();
+        let response = authenticated_h2
+            .get(format!("https://localhost:{}/peer", address.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.text().await.unwrap(), "true:https");
+
         let _ = stop.send(());
         thread.join().unwrap();
-        assert!(String::from_utf8_lossy(&response).ends_with("true:https"));
     }
 
     #[actix_web::test]
