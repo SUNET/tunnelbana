@@ -4,10 +4,6 @@
 
 # tunnelbana
 
-Current release: **0.5.1** (2026-09-29). See the [changelog](CHANGELOG.md#051-2026-09-29).
-Main contains unreleased 0.6.0 changes; see
-[Upgrading from 0.5.1](docs/src/upgrading.md) for identifier, session and deployment changes.
-
 A high-performance, SATOSA-like **identity proxy** in Rust. It translates between
 identity protocols (OpenID Connect, OAuth 2.0, OpenID Federation, and
 SAML 2.0) using a plugin architecture: a **frontend** speaks to downstream
